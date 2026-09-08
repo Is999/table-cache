@@ -5,17 +5,18 @@ import (
 	"time"
 )
 
-// Store 定义 Manager 依赖的读取、批量变更和分布式锁契约。
+// Store 定义 Manager 的存储与锁契约；同一实例会被多个请求并发调用。
 type Store interface {
 	// AcquireRefreshLock 原子获取刷新锁；竞争失败时同时返回当前 owner。
 	AcquireRefreshLock(ctx context.Context, key string, value string, ttl time.Duration) (locked bool, owner string, err error)
-	// ApplyMutation 按故障安全顺序提交一次缓存变更。
+	// ApplyMutation 先登记索引、再写业务数据、最后清理旧 key；多批提交可能部分成功。
+	// 实际 AddIndex 必须持有与同索引全量替换、删除共用的 guard。
 	ApplyMutation(ctx context.Context, mutation StoreMutation) error
 	// Exists 判断指定 key 是否存在。
 	Exists(ctx context.Context, key string) (bool, error)
 	// ExistsMulti 批量判断 key 是否存在，返回 map[key]exists。
 	ExistsMulti(ctx context.Context, keys ...string) (map[string]bool, error)
-	// Read 按缓存类型读取 Redis 原始值。
+	// Read 返回原始值，未命中返回 ErrCacheMiss；类型依次为 string、map[string]string、[]string 或 []ZMember。
 	Read(ctx context.Context, key string, typ CacheType) (any, error)
 	// RefreshLock 仅当锁值与持有者标识一致时续期锁。
 	RefreshLock(ctx context.Context, key string, value string, ttl time.Duration) (bool, error)
@@ -29,7 +30,7 @@ type StoreValidator interface {
 	ValidateTablecacheStore() error
 }
 
-// refreshSnapshot 保存 RedisStore 的一次读穿快照；handled=false 时 Manager 使用通用 Store 回退路径。
+// refreshSnapshot 保存业务值和读取前观察到的完成代际；两个 Ready 分别区分缺失与合法空值。
 type refreshSnapshot struct {
 	Value       any    // Value 是已命中的业务原始值
 	ValueReady  bool   // ValueReady 表示业务值完整命中
@@ -37,10 +38,9 @@ type refreshSnapshot struct {
 	ResultReady bool   // ResultReady 表示完成代际存在
 }
 
-// CollectionPageStore 表示可选的集合分页读取能力。
-// RedisStore 默认实现该接口；业务可用它替代 HGetAll/LRange 0 -1 等全量读取。
+// CollectionPageStore 提供可选分页能力，也是 Manager 执行局部 Hash 读取的前置能力。
 type CollectionPageStore interface {
-	// ReadPage 按缓存类型分页读取 Redis 原始值。
+	// ReadPage 返回原始值和游标；Hash/Set 可能返回空页，只有 Cursor=0 才表示扫描完成。
 	ReadPage(ctx context.Context, key string, typ CacheType, options ReadPageOptions) (ReadPageResult, error)
 }
 
@@ -52,41 +52,43 @@ type HashFieldsStore interface {
 }
 
 // PrefixIndexStore 定义按前缀安全超集索引删除的能力，用于大 keyspace 下绕开全库 SCAN。
-// RedisStore 默认实现该接口；自定义 Store 未实现时，Manager 仅可通过 GuardedPatternStore 执行带锁 guard 的 SCAN 降级。
+// 未实现此接口时，Manager 只有在显式允许 SCAN 且实现 GuardedPatternStore 时才能降级删除。
 type PrefixIndexStore interface {
-	// DeletePrefixIndexKeys 分批遍历安全超集索引并删除真实 Redis key，索引成员在线保留。
+	// DeletePrefixIndexKeys 删除实际存在的成员 key；失去完整性证据时返回 ErrPrefixIndexUntrusted，禁止猜测剩余范围。
+	// guards 必须与同索引的追加、全量替换共用同一提交锁，避免删除期间发布新成员。
 	DeletePrefixIndexKeys(ctx context.Context, indexKey string, count int64, guards []LockGuard) (int64, error)
 }
 
 // PrefixReplaceStore 定义前缀目标的安全全量替换能力。
 // 实现必须先完整校验并写入新数据，再删除不在 KeepKeys 中的旧数据；失败时允许保留冗余数据，但不能先清空旧前缀。
 type PrefixReplaceStore interface {
-	// ReplacePrefix 写入当前快照并删除旧快照中的过期 key，返回实际删除数量。
+	// ReplacePrefix 写入当前快照并删除旧快照中不再保留的 key，返回实际删除数量。
 	ReplacePrefix(ctx context.Context, mutation PrefixReplaceMutation) (int64, error)
 }
 
 // PrefixReplaceMutation 描述一次前缀全量快照替换。
+// RedisStore 启用索引时拒绝 Entries/KeepKeys 中的精确 key "\x00tcm:pidx"，该值已被索引哨兵占用。
 type PrefixReplaceMutation struct {
-	Guards         []LockGuard   // Guards 是每批真实写删必须原子校验的锁 owner
+	Guards         []LockGuard   // Guards 须包含与同索引追加、删除共用的提交锁，每批写删都校验 owner
 	Prefix         string        // Prefix 是全量替换的业务前缀，用于校验分布式 Redis 的同槽约束
-	Entries        []Entry       // Entries 是本次快照需要写入的业务或元信息条目
-	KeepKeys       []string      // KeepKeys 是替换成功后必须保留的真实 Redis key，通常覆盖 Entries 及本轮保留元信息
+	Entries        []Entry       // Entries 是待写快照；全部校验通过后才开始写入，跨批失败可能留下部分新数据
+	KeepKeys       []string      // KeepKeys 指定清理时额外保留的实际 key；Entries 的 key 也会自动保留
 	DeletePatterns []string      // DeletePatterns 是旧索引不可信时用于枚举旧 key 的已转义 Redis glob pattern
-	IndexKey       string        // IndexKey 是前缀目标的索引 manifest key
-	ReadyKey       string        // ReadyKey 是当前索引可信标记，只用于选择索引或 SCAN 枚举路径
+	IndexKey       string        // IndexKey 是索引 manifest key；空值关闭本次索引维护
+	ReadyKey       string        // ReadyKey 表示索引已完成重建；仍需校验 manifest、活跃位图及分片哨兵
 	IndexTTL       time.Duration // IndexTTL 是索引可信窗口，分片成员会保留更长的安全窗口
 	ScanCount      int64         // ScanCount 是索引或 keyspace 分页枚举的单批建议数量
 }
 
-// MarkerReplaceStore 定义 String marker 与旧缓存的一致切换能力。
+// MarkerReplaceStore 定义 String marker 与旧缓存的一致切换能力，guard 校验必须与写删原子执行。
 type MarkerReplaceStore interface {
 	// ReplaceWithMarker 先写入 marker，成功后再删除同槽旧 key。
 	ReplaceWithMarker(ctx context.Context, guards []LockGuard, marker Entry, deleteKeys ...string) error
 }
 
-// FieldsEmptyStore 定义 Hash 字段组合空值的有界 registry 能力。
+// FieldsEmptyStore 定义字段组合的独立空值有效期，不能把某一组合为空推广到整个 Hash。
 type FieldsEmptyStore interface {
-	// ReplaceFieldsWithEmpty 删除请求字段并按独立 TTL 登记字段组合为空。
+	// ReplaceFieldsWithEmpty 在同一锁栅栏内删除请求字段并更新组合有效期，其它字段和有效组合保持不变。
 	ReplaceFieldsWithEmpty(ctx context.Context, guards []LockGuard, key string, registryKey string, fieldsID string, fields []string, ttl time.Duration) error
 	// HasFieldsEmpty 判断字段组合是否仍在有效期内。
 	HasFieldsEmpty(ctx context.Context, registryKey string, fieldsID string) (bool, error)
@@ -104,9 +106,9 @@ type PrefixMutationValidator interface {
 	ValidatePrefixMutation(ctx context.Context, prefix string) error
 }
 
-// PrefixMutationTopologyStore 暴露无需网络探测的前缀原子提交拓扑能力。
+// PrefixMutationTopologyStore 声明成员写入能否加入前缀锁、代际和索引协议。
 type PrefixMutationTopologyStore interface {
-	// AllowsPrefixMutation 表示当前部署能否安全执行该前缀的全量写删与索引维护。
+	// AllowsPrefixMutation 只判断成员提交协调能力；全量写删仍由 PrefixMutationValidator 校验。
 	AllowsPrefixMutation(prefix string) bool
 }
 
@@ -121,23 +123,26 @@ type StoreMutation struct {
 	Guards       []LockGuard           // Guards 是业务写删同一原子边界内必须校验的锁 owner
 	DeleteKeys   []string              // DeleteKeys 是需要删除的真实 Redis key 列表，来源于旧业务 key、空值元信息或重建结果元信息
 	WriteEntries []Entry               // WriteEntries 是需要写入的缓存条目，来源于 Loader 结果或内部元信息
-	AddIndex     []PrefixIndexMutation // AddIndex 表示需要把哪些 key 加入前缀索引集合，通常来源于写入成功的业务 key 或元信息 key
+	AddIndex     []PrefixIndexMutation // AddIndex 在业务写入前登记；非空登记且未传 Guards 时返回 ErrInvalidConfig
 }
 
-// PrefixIndexMutation 描述一次前缀索引集合的成员变更。
+// PrefixIndexMutation 只追加索引成员，在线删除保留旧成员以免覆盖并发写入的登记。
+// 调用方须与同索引的替换、删除共用提交锁并持有至调用结束，同一 owner 不得并发复用。
+// RedisStore 只校验 guard 的 owner；通过 Manager 调用时由 Manager 协调锁域。
 type PrefixIndexMutation struct {
-	IndexKey string        // IndexKey 是前缀目标对应的索引集合 Redis key
+	IndexKey string        // IndexKey 是索引入口；空值忽略本项，否则由它派生活跃位图和分片 key
 	TTL      time.Duration // TTL 是安全超集索引加入成员时刷新的有效保留时间，由 Store 校验
-	Keys     []string      // Keys 是需要加入索引集合的真实 Redis key 成员列表
+	// Keys 清理空白后无成员则忽略本项；RedisStore 拒绝精确值 "\x00tcm:pidx"，不限制其它含 NUL 的 key。
+	Keys []string
 }
 
-// Metrics 定义 tablecache 运行指标记录接口，可由 Prometheus、StatsD 或自定义埋点实现。
+// Metrics 由请求路径同步调用；实现须支持并发，避免阻塞，也不能将原始 key 用作高基数标签。
 type Metrics interface {
 	// RecordRefresh 记录一次刷新执行的结果与耗时。
 	RecordRefresh(ctx context.Context, index string, result string, duration time.Duration)
-	// RecordCacheHit 记录一次缓存命中次数。
+	// RecordCacheHit 记录底层命中；一次读穿可能在回源前后分别采样，逻辑结果见 LookupMetrics。
 	RecordCacheHit(ctx context.Context, index string)
-	// RecordCacheMiss 记录一次缓存未命中次数。
+	// RecordCacheMiss 记录底层未命中，空值占位也计入此项。
 	RecordCacheMiss(ctx context.Context, index string)
 	// RecordLockFailed 记录一次分布式锁竞争失败次数。
 	RecordLockFailed(ctx context.Context, index string)
@@ -152,7 +157,7 @@ type ExtendedMetrics interface {
 	RecordEmptyMarkerWrite(ctx context.Context, index string)
 	// RecordWaitTimeout 记录等待其它实例重建超时次数。
 	RecordWaitTimeout(ctx context.Context, index string)
-	// RecordPrefixWait 记录前缀全量刷新阻塞单 key 刷新的次数。
+	// RecordPrefixWait 记录单 key 等待前缀提交锁的次数，持锁方也可能是其它单 key 提交或前缀删除。
 	RecordPrefixWait(ctx context.Context, index string)
 	// RecordPrefixRetry 记录单 key 刷新因前缀全量刷新而重试的次数。
 	RecordPrefixRetry(ctx context.Context, index string)
@@ -167,7 +172,7 @@ type LookupMetrics interface {
 	Metrics
 	// RecordLookupState 记录读取最终状态（hit/miss/empty）。
 	RecordLookupState(ctx context.Context, index string, state LookupState)
-	// RecordLookupRefreshTriggered 记录 GetOrRefresh/LoadThrough 在 miss 后触发回源刷新的次数。
+	// RecordLookupRefreshTriggered 按 miss 后参与刷新的调用计数，包含等待或复用结果的调用，不等于 Loader 执行次数。
 	RecordLookupRefreshTriggered(ctx context.Context, index string)
 }
 
@@ -194,8 +199,8 @@ type Logger interface {
 	Warnf(format string, args ...any)
 }
 
-// Encoder 定义复杂缓存值的序列化函数，默认使用 encoding/json。
+// Encoder 编码 String 的非字符串输入及复杂集合成员；须支持并发，原生集合标量会绕过它。
 type Encoder func(value any) (string, error)
 
-// Decoder 定义缓存读取后的反序列化函数，默认使用 encoding/json。
+// Decoder 接收 String 原始字节或集合的 JSON，须支持并发；String 写入 *string 时不经过它。
 type Decoder func(data []byte, dest any) error

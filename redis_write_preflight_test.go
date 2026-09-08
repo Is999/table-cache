@@ -3,7 +3,6 @@ package tablecache
 import (
 	"context"
 	stdErrors "errors"
-	"net"
 	"sync/atomic"
 	"testing"
 
@@ -14,9 +13,7 @@ import (
 type redisCommandCountHook struct{ calls atomic.Int64 }
 
 func (h *redisCommandCountHook) DialHook(next redis.DialHook) redis.DialHook {
-	return func(ctx context.Context, network string, addr string) (net.Conn, error) {
-		return next(ctx, network, addr)
-	}
+	return next
 }
 
 func (h *redisCommandCountHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
@@ -68,6 +65,53 @@ func TestCollectionWriteLimitPreflightsBeforeEncoding(t *testing.T) {
 			}
 			if got := commands.calls.Load(); got != 0 {
 				t.Fatalf("Redis commands = %d, want 0", got)
+			}
+		})
+	}
+}
+
+// TestCollectionEncodingFailurePreventsMutation 验证后项成员编码失败时，前项写入与旧值删除均未发送到 Redis。
+func TestCollectionEncodingFailurePreventsMutation(t *testing.T) {
+	for _, typ := range []CacheType{TypeHash, TypeList, TypeSet, TypeZSet} {
+		t.Run(string(typ), func(t *testing.T) {
+			server := runStandaloneRedis(t)
+			client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+			t.Cleanup(func() { _ = client.Close() })
+			if err := client.Set(t.Context(), "encoding:old", "keep", 0).Err(); err != nil {
+				t.Fatal(err)
+			}
+			commands := &redisCommandCountHook{}
+			client.AddHook(commands)
+			// struct 成员强制使用自定义编码器；返回的哨兵须原样保留在错误链中。
+			cause := stdErrors.New("collection encoder failed")
+			store := NewRedisStore(client, WithRedisEncoder(func(any) (string, error) {
+				return "", cause
+			}))
+			member := struct{}{}
+			var value any = []any{member}
+			if typ == TypeHash {
+				value = map[string]any{"id": member}
+			} else if typ == TypeZSet {
+				value = []ZMember{{Member: member, Score: 7}}
+			}
+			err := store.ApplyMutation(t.Context(), StoreMutation{
+				WriteEntries: []Entry{
+					{Key: "encoding:first", Type: TypeString, Value: "new"},
+					{Key: "encoding:collection", Type: typ, Value: value},
+				},
+				DeleteKeys: []string{"encoding:old"},
+			})
+			if !stdErrors.Is(err, cause) {
+				t.Fatalf("ApplyMutation() error = %v, want encoder failure", err)
+			}
+			if got := commands.calls.Load(); got != 0 {
+				t.Fatalf("Redis commands before encoding failure = %d, want 0", got)
+			}
+			if exists, err := client.Exists(t.Context(), "encoding:first", "encoding:collection").Result(); err != nil || exists != 0 {
+				t.Fatalf("rejected mutation keys = %d, error = %v; want 0, nil", exists, err)
+			}
+			if old, err := client.Get(t.Context(), "encoding:old").Result(); err != nil || old != "keep" {
+				t.Fatalf("old value = %q, error = %v; want keep, nil", old, err)
 			}
 		})
 	}

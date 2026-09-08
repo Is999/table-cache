@@ -129,17 +129,15 @@ type prefixIndexPipelineLimitHook struct {
 	secondChunkRequiresSentinel atomic.Bool
 }
 
-// DialHook 不改变 Redis 建连行为。
 func (h *prefixIndexPipelineLimitHook) DialHook(next redis.DialHook) redis.DialHook {
 	return next
 }
 
-// ProcessHook 不改变单命令行为。
 func (h *prefixIndexPipelineLimitHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 	return next
 }
 
-// ProcessPipelineHook 记录每个前缀索引 Pipeline 的命令数量。
+// ProcessPipelineHook 同时观察第二批哨兵要求，防止拆批丢失前批完整性约束。
 func (h *prefixIndexPipelineLimitHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
 	return func(ctx context.Context, cmds []redis.Cmder) error {
 		if !prefixIndexAddPipeline(cmds) {
@@ -157,12 +155,10 @@ func (h *prefixIndexPipelineLimitHook) ProcessPipelineHook(next redis.ProcessPip
 	}
 }
 
-// DialHook 不改变 Redis 建连行为。
 func (h *splitPrefixIndexPipelineHook) DialHook(next redis.DialHook) redis.DialHook {
 	return next
 }
 
-// ProcessHook 不改变单命令行为。
 func (h *splitPrefixIndexPipelineHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 	return next
 }

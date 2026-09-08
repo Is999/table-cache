@@ -2,11 +2,16 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Is999/go-utils/errors"
 	"github.com/alicebob/miniredis/v2"
@@ -39,6 +44,72 @@ func (failingUserModel) FindOne(ctx context.Context, id int64) (*User, error) {
 // FindAll 模拟全量数据库查询失败。
 func (failingUserModel) FindAll(ctx context.Context) ([]User, error) {
 	return nil, errors.Errorf("database password=secret full scan")
+}
+
+// 这些数据源覆盖可承载 nil 的非指针类型；方法不访问接收者，以免用方法 panic 代替构造校验。
+type mapUserModel map[int64]User
+type sliceUserModel []User
+type funcUserModel func()
+type chanUserModel chan User
+
+func (mapUserModel) FindOne(context.Context, int64) (*User, error) { return nil, nil }
+func (mapUserModel) FindAll(context.Context) ([]User, error)       { return nil, nil }
+func (sliceUserModel) FindOne(context.Context, int64) (*User, error) {
+	return nil, nil
+}
+func (sliceUserModel) FindAll(context.Context) ([]User, error) { return nil, nil }
+func (funcUserModel) FindOne(context.Context, int64) (*User, error) {
+	return nil, nil
+}
+func (funcUserModel) FindAll(context.Context) ([]User, error) { return nil, nil }
+func (chanUserModel) FindOne(context.Context, int64) (*User, error) {
+	return nil, nil
+}
+func (chanUserModel) FindAll(context.Context) ([]User, error) { return nil, nil }
+
+// TestNewUserCacheModelValidation 要求缺失数据源在构造期拒绝，合法零值不误判且整个校验不连接 Redis。
+func TestNewUserCacheModelValidation(t *testing.T) {
+	var dials atomic.Int64
+	client := redis.NewClient(&redis.Options{
+		Addr: "127.0.0.1:1",
+		Dialer: func(context.Context, string, string) (net.Conn, error) {
+			dials.Add(1)
+			return nil, errors.New("unexpected Redis dial")
+		},
+	})
+	t.Cleanup(func() { _ = client.Close() })
+	for _, test := range []struct {
+		name    string
+		model   userModel
+		invalid bool
+	}{
+		{name: "nil interface", invalid: true},
+		{name: "nil pointer", model: (*memoryUserModel)(nil), invalid: true},
+		{name: "nil map", model: mapUserModel(nil), invalid: true},
+		{name: "nil slice", model: sliceUserModel(nil), invalid: true},
+		{name: "nil func", model: funcUserModel(nil), invalid: true},
+		{name: "nil chan", model: chanUserModel(nil), invalid: true},
+		{name: "zero value", model: failingUserModel{}},
+		{name: "empty pointer", model: new(memoryUserModel)},
+		{name: "empty map", model: mapUserModel{}},
+		{name: "empty slice", model: sliceUserModel{}},
+		{name: "non-nil func", model: funcUserModel(func() {})},
+		{name: "non-nil chan", model: make(chanUserModel)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cache, err := NewUserCache(client, test.model)
+			if test.invalid {
+				if cache != nil || err == nil || err.Error() != "示例用户数据源不能为空" {
+					t.Fatalf("NewUserCache() cache=%v error=%v, want nil and missing data source error", cache, err)
+				}
+			} else if cache == nil || err != nil {
+				t.Fatalf("NewUserCache() cache=%v error=%v, want accepted model", cache, err)
+			}
+		})
+	}
+	if got := dials.Load(); got != 0 {
+		t.Fatalf("constructor Redis dials = %d, want 0", got)
+	}
 }
 
 // newTestUserCache 创建使用独立内存 Redis 的示例缓存。
@@ -78,6 +149,10 @@ func TestUserCacheFlow(t *testing.T) {
 		exampleKeyPrefix + "user_profile::1::",
 		exampleKeyPrefix + "user_profile:1:",
 		exampleKeyPrefix + "user_profile:1:extra",
+		exampleKeyPrefix + "user_profile:01",
+		exampleKeyPrefix + "user_profile:+1",
+		exampleKeyPrefix + "user_profile:0",
+		exampleKeyPrefix + "user_profile:-1",
 	} {
 		if err := cache.Manager().RefreshByKey(ctx, invalidKey); err == nil {
 			t.Fatalf("RefreshByKey(%s) error = nil", invalidKey)
@@ -246,6 +321,7 @@ func TestLoadConfigValidation(t *testing.T) {
 		{name: "invalid addr map", values: map[string]string{"TABLECACHE_REDIS_ADDR_MAP": "redis-node"}, wantErr: true},
 		{name: "duplicate addr map", values: map[string]string{"TABLECACHE_REDIS_ADDR_MAP": "node=127.0.0.1,node=127.0.0.2"}, wantErr: true},
 		{name: "single multiple addresses", values: map[string]string{"TABLECACHE_REDIS_ADDRS": "127.0.0.1:6379,127.0.0.1:6380"}, wantErr: true},
+		{name: "empty address list", values: map[string]string{"TABLECACHE_REDIS_ADDRS": ",, "}, wantErr: true},
 		{name: "cluster db", values: map[string]string{"TABLECACHE_REDIS_TYPE": "cluster", "TABLECACHE_REDIS_DB": "1"}, wantErr: true},
 	}
 	for _, test := range tests {
@@ -264,6 +340,26 @@ func TestLoadConfigValidation(t *testing.T) {
 	}
 }
 
+// TestValidateConfigRejectsEmptyRedisAddress 避免直接配置的空节点触发 go-redis 默认地址回退。
+func TestValidateConfigRejectsEmptyRedisAddress(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		typ   string
+		addrs []string
+	}{
+		{name: "empty single", typ: "single", addrs: []string{""}},
+		{name: "blank single", typ: "single", addrs: []string{" "}},
+		{name: "empty cluster seed", typ: "cluster", addrs: []string{"127.0.0.1:7001", ""}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			config := Config{HTTPAddr: defaultHTTPAddr, RedisType: test.typ, RedisAddrs: test.addrs, RedisPoolSize: 1}
+			if err := validateConfig(config); err == nil {
+				t.Fatal("validateConfig() error = nil, want invalid Redis address")
+			}
+		})
+	}
+}
+
 // TestIsClusterShardsUnsupported 验证 Redis 6.2 会选择 ClusterSlots 协议。
 func TestIsClusterShardsUnsupported(t *testing.T) {
 	if !isClusterShardsUnsupported(errors.New("ERR unknown subcommand 'SHARDS'. Try CLUSTER HELP.")) {
@@ -271,5 +367,175 @@ func TestIsClusterShardsUnsupported(t *testing.T) {
 	}
 	if isClusterShardsUnsupported(errors.New("ERR cluster is down")) {
 		t.Fatalf("unrelated cluster error should not enable fallback")
+	}
+}
+
+// clusterShardsReplyHook 提供固定 SHARDS 响应，隔离拓扑转换测试的网络依赖。
+type clusterShardsReplyHook struct{ node redis.Node }
+
+func (h clusterShardsReplyHook) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (h clusterShardsReplyHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+func (h clusterShardsReplyHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if shardCmd, ok := cmd.(*redis.ClusterShardsCmd); ok {
+			shardCmd.SetVal([]redis.ClusterShard{{
+				Slots: []redis.SlotRange{{Start: 0, End: 16383}},
+				Nodes: []redis.Node{h.node},
+			}})
+			return nil
+		}
+		return fmt.Errorf("unexpected command %s", cmd.Name())
+	}
+}
+
+// TestClusterTopologySelectsTransportPort 检查地址改写后，master 客户端的端口与 TLS 配置仍匹配。
+func TestClusterTopologySelectsTransportPort(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		tls  bool
+		port int64
+		want string
+	}{
+		{name: "plain dual port", port: 6379, want: "mapped.example:6379"},
+		{name: "TLS dual port", tls: true, port: 6379, want: "mapped.example:6380"},
+		{name: "TLS only", tls: true, port: 0, want: "mapped.example:6380"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var tlsConfig *tls.Config
+			if test.tls {
+				tlsConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+			}
+			seed := redis.NewClient(&redis.Options{Addr: "seed.example:6380", TLSConfig: tlsConfig})
+			t.Cleanup(func() { _ = seed.Close() })
+			seed.AddHook(clusterShardsReplyHook{node: redis.Node{
+				ID: "master", Role: "master", Endpoint: "redis.example", IP: "127.0.0.1",
+				Port: test.port, TLSPort: 6380, Health: "online",
+			}})
+			slots, err := loadClusterTopologySlots(t.Context(), seed, map[string]string{"redis.example": "mapped.example"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cluster := redis.NewClusterClient(&redis.ClusterOptions{
+				TLSConfig:    tlsConfig,
+				ClusterSlots: func(context.Context) ([]redis.ClusterSlot, error) { return slots, nil },
+			})
+			t.Cleanup(func() { _ = cluster.Close() })
+			var count atomic.Int64
+			err = cluster.ForEachMaster(t.Context(), func(_ context.Context, master *redis.Client) error {
+				count.Add(1)
+				options := master.Options()
+				t.Logf("master addr=%s TLS=%t", options.Addr, options.TLSConfig != nil)
+				if options.Addr != test.want || (options.TLSConfig != nil) != test.tls {
+					return fmt.Errorf("master addr=%s TLS=%t, want addr=%s TLS=%t", options.Addr, options.TLSConfig != nil, test.want, test.tls)
+				}
+				return nil
+			})
+			if err != nil {
+				t.Error(err)
+			}
+			if count.Load() != 1 {
+				t.Errorf("master count=%d, want 1", count.Load())
+			}
+		})
+	}
+}
+
+// TestNewRedisClientClusterTLS 验证真实 TLS 握手、SHARDS 解析和 master 读写使用同一传输配置。
+func TestNewRedisClientClusterTLS(t *testing.T) {
+	// 复用标准库测试证书；本测试跳过身份校验，只验证加密传输与端口路由。
+	certificateServer := httptest.NewTLSServer(http.NotFoundHandler())
+	t.Cleanup(certificateServer.Close)
+	serverTLS := &tls.Config{Certificates: certificateServer.TLS.Certificates, MinVersion: tls.VersionTLS12}
+	certificateServer.Close()
+	server := miniredis.NewMiniRedis()
+	if err := server.StartTLS(serverTLS); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(server.Close)
+	tlsPort := server.Server().Addr().Port
+
+	// 明文端口只统计误连并立即关闭，错误路由不会卡在 TLS 握手阶段。
+	plain, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plainConnections atomic.Int64
+	var acceptLoop sync.WaitGroup
+	acceptLoop.Go(func() {
+		for {
+			conn, err := plain.Accept()
+			if err != nil {
+				return
+			}
+			plainConnections.Add(1)
+			_ = conn.Close()
+		}
+	})
+	t.Cleanup(func() {
+		_ = plain.Close()
+		acceptLoop.Wait()
+	})
+	plainPort := plain.Addr().(*net.TCPAddr).Port
+
+	// miniredis 默认不返回 tls-port；只替换双端口拓扑，握手与数据命令仍由它处理。
+	var shardsCalls atomic.Int64
+	server.Server().SetPreHook(func(peer *miniredisserver.Peer, command string, args ...string) bool {
+		if !strings.EqualFold(command, "cluster") || len(args) != 1 || !strings.EqualFold(args[0], "shards") {
+			return false
+		}
+		shardsCalls.Add(1)
+		peer.WriteLen(1)
+		peer.WriteMapLen(2)
+		peer.WriteBulk("slots")
+		peer.WriteLen(2)
+		peer.WriteInt(0)
+		peer.WriteInt(16383)
+		peer.WriteBulk("nodes")
+		peer.WriteLen(1)
+		peer.WriteMapLen(6)
+		peer.WriteBulk("id")
+		peer.WriteBulk("master")
+		peer.WriteBulk("endpoint")
+		peer.WriteBulk("redis.test")
+		peer.WriteBulk("port")
+		peer.WriteInt(plainPort)
+		peer.WriteBulk("tls-port")
+		peer.WriteInt(tlsPort)
+		peer.WriteBulk("role")
+		peer.WriteBulk("master")
+		peer.WriteBulk("health")
+		peer.WriteBulk("online")
+		return true
+	})
+
+	// 从示例入口执行启动 PING，再按真实槽位路由读写；localhost 保留地址映射链路。
+	client, err := newRedisClient(Config{
+		HTTPAddr:                   "127.0.0.1:0",
+		RedisType:                  "cluster",
+		RedisAddrs:                 []string{server.Addr()},
+		RedisAddrMap:               map[string]string{"redis.test": "localhost"},
+		RedisPoolSize:              2,
+		RedisTLS:                   true,
+		RedisTLSInsecureSkipVerify: true,
+	})
+	if err != nil {
+		t.Fatalf("newRedisClient() error = %v, plaintext connections = %d", err, plainConnections.Load())
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := client.Set(ctx, "tls:{routing}:value", "through-master", 0).Err(); err != nil {
+		t.Fatalf("Set() error = %v", err)
+	}
+	if value, err := client.Get(ctx, "tls:{routing}:value").Result(); err != nil || value != "through-master" {
+		t.Fatalf("Get() = %q, %v, want through-master", value, err)
+	}
+	if shardsCalls.Load() == 0 {
+		t.Error("SHARDS callback was not called")
+	}
+	if count := plainConnections.Load(); count != 0 {
+		t.Errorf("plaintext connections = %d, want 0", count)
 	}
 }

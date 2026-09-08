@@ -47,7 +47,7 @@ func (s *notifyAcquireStore) AcquireRefreshLock(ctx context.Context, key string,
 	return s.RedisStore.AcquireRefreshLock(ctx, key, value, ttl)
 }
 
-// neverOwnedStore 模拟 owner 持续轮换且方法忽略 ctx 的自定义 Store。
+// neverOwnedStore 模拟始终无法获锁且方法忽略 ctx 的自定义 Store。
 type neverOwnedStore struct{}
 
 // AcquireRefreshLock 始终返回竞争失败。
@@ -55,13 +55,13 @@ func (*neverOwnedStore) AcquireRefreshLock(context.Context, string, string, time
 	return false, "other-owner", nil
 }
 
-// ApplyMutation 实现 Store 变更契约。
+// ApplyMutation 不产生副作用，预算用例只观察始终未获锁的路径。
 func (*neverOwnedStore) ApplyMutation(context.Context, StoreMutation) error { return nil }
 
-// Exists 实现 Store 存在性契约。
+// Exists 将元信息视为缺失，使等待者继续尝试获锁。
 func (*neverOwnedStore) Exists(context.Context, string) (bool, error) { return false, nil }
 
-// ExistsMulti 实现 Store 批量存在性契约。
+// ExistsMulti 不提供完成证据，使批量轮询继续等待。
 func (*neverOwnedStore) ExistsMulti(context.Context, ...string) (map[string]bool, error) {
 	return map[string]bool{}, nil
 }
@@ -71,12 +71,12 @@ func (*neverOwnedStore) Read(context.Context, string, CacheType) (any, error) {
 	return nil, ErrCacheMiss
 }
 
-// RefreshLock 实现 Store 续期契约。
+// RefreshLock 不授予租约，保持测试始终未获锁的前提。
 func (*neverOwnedStore) RefreshLock(context.Context, string, string, time.Duration) (bool, error) {
 	return false, nil
 }
 
-// ReleaseLock 实现 Store 释放契约。
+// ReleaseLock 不产生副作用，替身没有可释放的锁。
 func (*neverOwnedStore) ReleaseLock(context.Context, string, string) (bool, error) {
 	return false, nil
 }
@@ -121,11 +121,12 @@ func (h *roundTripCountingHook) ProcessHook(next redis.ProcessHook) redis.Proces
 	}
 }
 
-// ProcessPipelineHook 统计一次 Pipeline 网络批次。
+// ProcessPipelineHook 同时观测网络批次和命令峰值，检查拆批是否有界。
 func (h *roundTripCountingHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
 	return func(ctx context.Context, cmds []redis.Cmder) error {
 		h.roundTrips.Add(1)
 		count := int64(len(cmds))
+		// 多个请求可能并发上报，较小批次不能覆盖已观测到的峰值。
 		for current := h.maxCommands.Load(); count > current && !h.maxCommands.CompareAndSwap(current, count); current = h.maxCommands.Load() {
 		}
 		return next(ctx, cmds)
@@ -351,6 +352,7 @@ func TestManagerLoadThroughClosesFastOwnerWindow(t *testing.T) {
 				result, err := managerB.GetOrRefresh(context.Background(), key, &value)
 				responseB <- lookupResponse{result: result, err: err}
 			}()
+			// B 已读到 miss 但尚未抢锁，先让 A 发布完成结果再释放 B。
 			<-storeB.started
 			close(releaseLoader)
 			first := <-responseA
@@ -447,7 +449,7 @@ func TestDistributedScheduledAndLoadThroughScopesStayIsolated(t *testing.T) {
 	}
 }
 
-// TestRefreshOperationHasTotalBudget 验证 IgnoreCancel 下 owner 持续轮换也会受内部总预算终止。
+// TestRefreshOperationHasTotalBudget 验证 IgnoreCancel 下持续锁竞争仍受内部总预算终止。
 func TestRefreshOperationHasTotalBudget(t *testing.T) {
 	manager, err := NewManager(&neverOwnedStore{}, []Target{{
 		Index: "total-budget", Key: "total-budget", Type: TypeString,
@@ -556,7 +558,49 @@ func TestRuntimeResourceLimitsFailAtConstruction(t *testing.T) {
 	}
 }
 
-// TestClusterReplicaReadRoutingIsRejected 验证缓存一致性依赖的 Cluster 读取不会被路由到副本。
+// embeddedClusterClient 模拟生产代码常见的 Cluster 客户端装饰器，嵌入类型会提升 Options 和拓扑方法。
+type embeddedClusterClient struct {
+	*redis.ClusterClient
+}
+
+// embeddedSingleClient 模拟保留单节点 Options 能力的常见客户端装饰器。
+type embeddedSingleClient struct {
+	*redis.Client
+}
+
+// optionsOnlySingleClient 模拟显式透出单节点配置的组合式装饰器。
+type optionsOnlySingleClient struct {
+	redis.UniversalClient
+	options *redis.Options // options 是包装器创建底层客户端时使用的只读配置
+}
+
+// Options 暴露底层单节点路由配置，供构造期区分不透明客户端。
+func (c *optionsOnlySingleClient) Options() *redis.Options {
+	return c.options
+}
+
+// optionsOnlyClusterClient 模拟保留路由配置、但未暴露全节点扫描能力的 Cluster 装饰器。
+type optionsOnlyClusterClient struct {
+	redis.UniversalClient
+	options *redis.ClusterOptions // options 是包装器创建底层客户端时使用的只读配置
+}
+
+// Options 暴露底层 Cluster 路由配置，不表示包装器支持跨节点 SCAN。
+func (c *optionsOnlyClusterClient) Options() *redis.ClusterOptions {
+	return c.options
+}
+
+// opaqueClusterClient 模拟只暴露主节点遍历、无法审计底层路由配置的自定义装饰器。
+type opaqueClusterClient struct {
+	redis.UniversalClient
+}
+
+// ForEachMaster 仅满足 Cluster 拓扑能力；校验应在调用该方法前拒绝缺失的路由配置。
+func (*opaqueClusterClient) ForEachMaster(context.Context, func(context.Context, *redis.Client) error) error {
+	return nil
+}
+
+// TestClusterReplicaReadRoutingIsRejected 验证三种可审计的 Cluster 客户端形态都不能绕过副本读校验。
 func TestClusterReplicaReadRoutingIsRejected(t *testing.T) {
 	for name, options := range map[string]*redis.ClusterOptions{
 		"readonly":         {Addrs: []string{"127.0.0.1:1"}, ReadOnly: true},
@@ -566,8 +610,133 @@ func TestClusterReplicaReadRoutingIsRejected(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			client := redis.NewClusterClient(options)
 			t.Cleanup(func() { _ = client.Close() })
-			if err := NewRedisStore(client).ValidateTablecacheStore(); err == nil {
-				t.Fatal("ValidateTablecacheStore() error = nil")
+			for kind, candidate := range map[string]redis.UniversalClient{
+				"direct":       client,
+				"embedded":     &embeddedClusterClient{ClusterClient: client},
+				"options only": &optionsOnlyClusterClient{UniversalClient: client, options: options},
+			} {
+				if err := NewRedisStore(candidate).ValidateTablecacheStore(); err == nil {
+					t.Fatalf("ValidateTablecacheStore(%s) error = nil", kind)
+				}
+			}
+		})
+	}
+	client := redis.NewClusterClient(&redis.ClusterOptions{Addrs: []string{"127.0.0.1:1"}})
+	t.Cleanup(func() { _ = client.Close() })
+	if err := NewRedisStore(&embeddedClusterClient{ClusterClient: client}).ValidateTablecacheStore(); err != nil {
+		t.Fatalf("ValidateTablecacheStore(safe embedded) error = %v", err)
+	}
+	optionsOnly := &optionsOnlyClusterClient{UniversalClient: client, options: client.Options()}
+	store := NewRedisStore(optionsOnly)
+	if err := store.ValidateTablecacheStore(); err != nil {
+		t.Fatalf("ValidateTablecacheStore(safe options only) error = %v", err)
+	}
+	if !store.AllowsPrefixMutation("tc:{safe}:") {
+		t.Fatal("AllowsPrefixMutation(safe options only) = false")
+	}
+	if err := store.ValidatePrefixMutation(t.Context(), "tc:{safe}:"); !stdErrors.Is(err, ErrRedisTopologyUnsupported) {
+		t.Fatalf("ValidatePrefixMutation(safe options only) error = %v, want ErrRedisTopologyUnsupported", err)
+	}
+}
+
+// TestSingleClientWrappersExposeTopology 验证单节点装饰器只有保留 Options 能力才可通过构造校验。
+func TestSingleClientWrappersExposeTopology(t *testing.T) {
+	client := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1"})
+	t.Cleanup(func() { _ = client.Close() })
+	for name, candidate := range map[string]redis.UniversalClient{
+		"direct":       client,
+		"embedded":     &embeddedSingleClient{Client: client},
+		"options only": &optionsOnlySingleClient{UniversalClient: client, options: client.Options()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := NewRedisStore(candidate).ValidateTablecacheStore(); err != nil {
+				t.Fatalf("ValidateTablecacheStore() error = %v", err)
+			}
+		})
+	}
+}
+
+// TestOpaqueRedisClientsAreRejected 验证完全隐藏底层 Options 的客户端不会被误判为安全拓扑。
+func TestOpaqueRedisClientsAreRejected(t *testing.T) {
+	clients := map[string]redis.UniversalClient{
+		"single":  redis.NewClient(&redis.Options{Addr: "127.0.0.1:1"}),
+		"cluster": redis.NewClusterClient(&redis.ClusterOptions{Addrs: []string{"127.0.0.1:1"}}),
+	}
+	for name, client := range clients {
+		t.Run(name, func(t *testing.T) {
+			t.Cleanup(func() { _ = client.Close() })
+			wrapper := &opaqueRedisClient{UniversalClient: client}
+			if err := NewRedisStore(wrapper).ValidateTablecacheStore(); !stdErrors.Is(err, ErrRedisTopologyUnsupported) {
+				t.Fatalf("ValidateTablecacheStore() error = %v, want ErrRedisTopologyUnsupported", err)
+			}
+		})
+	}
+}
+
+// TestOptionsOnlyClusterWrapperCoordinatesPrefixMembers 验证普通成员仍进入可识别 Manager 的索引删除协议。
+func TestOptionsOnlyClusterWrapperCoordinatesPrefixMembers(t *testing.T) {
+	ctx := t.Context()
+	server := runStandaloneRedis(t)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	clusterOptions := &redis.ClusterOptions{}
+	fullStore := NewRedisStore(&testMasterScanner{
+		UniversalClient: client,
+		masters:         []*redis.Client{client},
+		clusterOptions:  clusterOptions,
+	})
+	memberStore := NewRedisStore(&optionsOnlyClusterClient{UniversalClient: client, options: clusterOptions})
+	const logicalPrefix = "wrapper:{tenant}:"
+	fullManager, err := newTestManager(fullStore, []Target{{
+		Index: "wrapper", Key: logicalPrefix, Type: TypeString,
+		Loader: func(_ context.Context, params LoadParams) ([]Entry, error) {
+			return []Entry{{Key: params.Target.Key + "old", Type: TypeString, Value: "old"}}, nil
+		},
+	}}, WithScanFallback(false))
+	if err != nil {
+		t.Fatalf("newTestManager(full) error = %v", err)
+	}
+	memberManager, err := newTestManager(memberStore, []Target{{
+		Index: "wrapper", Key: logicalPrefix, Type: TypeString,
+		Loader: func(_ context.Context, params LoadParams) ([]Entry, error) {
+			return []Entry{{Key: params.Key, Type: TypeString, Value: "new"}}, nil
+		},
+	}})
+	if err != nil {
+		t.Fatalf("newTestManager(member) error = %v", err)
+	}
+	prefix := defaultPhysicalKey(logicalPrefix)
+	if err := fullManager.RefreshByKey(ctx, prefix); err != nil {
+		t.Fatalf("RefreshByKey(full) error = %v", err)
+	}
+	memberKey := prefix + "new"
+	if err := memberManager.RefreshByKey(ctx, memberKey); err != nil {
+		t.Fatalf("RefreshByKey(member) error = %v", err)
+	}
+	if !testPrefixIndexContains(ctx, client, fullManager.prefixIndexKey(fullManager.prefixTargets[0]), memberKey) {
+		t.Fatal("member key was not added to the shared prefix index")
+	}
+	if err := fullManager.DeleteByPrefix(ctx, prefix); err != nil {
+		t.Fatalf("DeleteByPrefix() error = %v", err)
+	}
+	exists, err := client.Exists(ctx, memberKey).Result()
+	if err != nil || exists != 0 {
+		t.Fatalf("Exists(member) = %d,%v after indexed delete", exists, err)
+	}
+}
+
+// TestClientWrapperWithoutRouteOptionsIsRejected 验证缺失或未返回路由配置的装饰器按未知拓扑拒绝。
+func TestClientWrapperWithoutRouteOptionsIsRejected(t *testing.T) {
+	client := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1"})
+	t.Cleanup(func() { _ = client.Close() })
+	for name, wrapper := range map[string]redis.UniversalClient{
+		"missing options method": &opaqueClusterClient{UniversalClient: client},
+		"nil cluster options":    &testMasterScanner{UniversalClient: client},
+		"nil single options":     &optionsOnlySingleClient{UniversalClient: client},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := NewRedisStore(wrapper).ValidateTablecacheStore(); !stdErrors.Is(err, ErrRedisTopologyUnsupported) {
+				t.Fatalf("ValidateTablecacheStore() error = %v, want ErrRedisTopologyUnsupported", err)
 			}
 		})
 	}

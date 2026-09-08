@@ -33,8 +33,8 @@ const (
 
 // LoadThroughBatchAdminItem 表示管理页可直接返回的单条批量读穿结果。
 type LoadThroughBatchAdminItem struct {
-	Key       string      `json:"key"`       // Key 是当前批量项的缓存 key
-	Success   bool        `json:"success"`   // Success 表示当前批量项是否执行成功
+	Key       string      `json:"key"`       // 沿用逐项结果的 key，不额外规范化或去重
+	Success   bool        `json:"success"`   // 无执行错误即为 true，不代表缓存命中或源数据存在
 	Code      string      `json:"code"`      // Code 是稳定且不包含内部细节的结果码
 	Message   string      `json:"message"`   // Message 是可安全展示的结果文案
 	State     LookupState `json:"state"`     // State 是当前批量项最终命中状态
@@ -48,19 +48,19 @@ type LoadThroughBatchAdminResponse struct {
 	Code    string                      `json:"code"`    // Code 是稳定且不包含内部细节的结果码
 	Message string                      `json:"message"` // Message 是面向管理页展示的安全文案
 	Error   error                       `json:"-"`       // Error 保留整批聚合错误，供调用方在受控日志中使用
-	Summary LoadThroughBatchSummary     `json:"summary"` // Summary 是当前批量结果的汇总统计
-	Items   []LoadThroughBatchAdminItem `json:"items"`   // Items 是当前批量每一项的明细结果
+	Summary LoadThroughBatchSummary     `json:"summary"` // 有明细时重新汇总；无明细时保留调用方提供的统计
+	Items   []LoadThroughBatchAdminItem `json:"items"`   // 保留输入顺序和重复项；构造器在空批次返回 [] 而非 null
 }
 
 // BuildLoadThroughBatchAdminResponse 根据批量结果构建管理页标准响应结构。
 func BuildLoadThroughBatchAdminResponse(results []LoadThroughBatchResult) LoadThroughBatchAdminResponse {
-	summary := SummarizeLoadThroughBatchResults(results)
-	return BuildLoadThroughBatchAdminResponseWithSummary(results, summary, nil)
+	// 非空批次由 WithSummary 统一汇总；空批次仍输出 failedKeys: []，保持管理页 JSON 形状。
+	return BuildLoadThroughBatchAdminResponseWithSummary(results, LoadThroughBatchSummary{FailedKeys: []string{}}, nil)
 }
 
-// BuildLoadThroughBatchAdminResponseWithSummary 根据批量结果、汇总信息和聚合错误构建管理页标准响应结构。
+// BuildLoadThroughBatchAdminResponseWithSummary 将批量读穿结果转换为不含内部错误详情的管理响应。
 func BuildLoadThroughBatchAdminResponseWithSummary(results []LoadThroughBatchResult, summary LoadThroughBatchSummary, err error) LoadThroughBatchAdminResponse {
-	// 有逐项结果时以逐项结果重新汇总，避免调用方传入过期 summary 后响应状态互相矛盾。
+	// 有明细时重算可能过期的汇总，无明细时保留调用方统计。
 	if len(results) > 0 {
 		summary = SummarizeLoadThroughBatchResults(results)
 	}
@@ -93,8 +93,9 @@ func BuildLoadThroughBatchAdminResponseWithSummary(results []LoadThroughBatchRes
 	}
 }
 
-// adminBatchResult 返回与批量执行结果一致的成功标记、结果码和安全文案。
+// adminBatchResult 将整批结果映射为管理页可展示的状态与文案。
 func adminBatchResult(hasFailedItem bool, err error, successMessage string, partialMessage string) (bool, string, string) {
+	// 批次错误不能覆盖已确认的逐项失败状态。
 	if hasFailedItem {
 		return false, AdminCodePartialFailure, partialMessage
 	}

@@ -9,7 +9,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"os"
 	"reflect"
 	"strings"
 	"sync/atomic"
@@ -22,7 +21,7 @@ import (
 )
 
 const (
-	// defaultLockTTL 表示缓存重建锁默认持有时间。
+	// defaultLockTTL 是刷新锁的默认租约，刷新期间通过续期延长。
 	defaultLockTTL = 10 * time.Second
 	// defaultKeyPrefix 表示业务缓存 key 的默认命名空间前缀，用于和非 tablecache 管理的 Redis key 隔离。
 	defaultKeyPrefix = "tc:"
@@ -32,7 +31,7 @@ const (
 	defaultWaitStepMax = 250 * time.Millisecond
 	// defaultEmptyTTL 表示空值占位缓存默认过期时间。
 	defaultEmptyTTL = 2 * time.Minute
-	// defaultScanCount 表示清理前缀缓存时 Redis SCAN 的单次扫描数量。
+	// defaultScanCount 是前缀清理的 SCAN COUNT 提示值，不限制单次返回数量。
 	defaultScanCount = int64(1000)
 	// defaultPrefixDeleteConcurrency 表示 DeleteByPrefix 默认按 pattern 串行删除，避免默认清理任务过度抢占 Redis。
 	defaultPrefixDeleteConcurrency = 1
@@ -42,11 +41,11 @@ const (
 	defaultRebuildResultTTL = 30 * time.Second
 	// defaultPrefixEpochTTL 表示前缀全量刷新代际元信息默认保留时间，避免长期运行产生无限元信息堆积。
 	defaultPrefixEpochTTL = 7 * 24 * time.Hour
-	// defaultPrefixKeyIndexTTL 表示前缀 key 索引默认保留时间；过期后会自动降级全库 SCAN，避免索引长期无人维护。
+	// defaultPrefixKeyIndexTTL 是索引默认保留时间，过期后仅在显式允许时降级 SCAN。
 	defaultPrefixKeyIndexTTL = 30 * 24 * time.Hour
 	// defaultRefreshConcurrency 表示批量刷新默认并发度，1 表示保守串行。
 	defaultRefreshConcurrency = 1
-	// defaultLoaderTimeout 表示 Loader 默认最长执行时间，避免异常回源长期占用锁和并发槽。
+	// defaultLoaderTimeout 是排队和回源共用的默认预算，Loader 必须响应上下文取消。
 	defaultLoaderTimeout = 30 * time.Second
 	// defaultLoaderConcurrency 表示单个 Manager 默认允许的并发回源数量。
 	defaultLoaderConcurrency = 32
@@ -60,7 +59,7 @@ const (
 	maxWaitAttempts = 100_000
 	// maxWorkerConcurrency 表示 Manager 批处理和 Loader 允许的并发硬上限。
 	maxWorkerConcurrency = 256
-	// maxScanCount 表示单次 Redis SCAN count 的生产安全硬上限。
+	// maxScanCount 限制 SCAN COUNT 配置，避免单轮扫描提示值过大。
 	maxScanCount = int64(100_000)
 	// maxOperationTimeout 表示锁和Loader允许的最大生产超时，避免异常配置放大等待循环。
 	maxOperationTimeout = 24 * time.Hour
@@ -82,7 +81,7 @@ var (
 	ErrLoaderRequired = errors.New("tablecache loader required")
 	// ErrWaitRebuildTimeout 表示等待其它实例重建缓存超时。
 	ErrWaitRebuildTimeout = errors.New("tablecache wait rebuild timeout")
-	// ErrRefreshLockLost 表示当前实例在刷新过程中失去重建锁所有权。
+	// ErrRefreshLockLost 表示当前持锁操作无法继续确认刷新锁或前缀提交锁的所有权。
 	ErrRefreshLockLost = errors.New("tablecache refresh lock lost")
 	// ErrCacheMiss 表示缓存未命中。
 	ErrCacheMiss = errors.New("tablecache cache miss")
@@ -96,7 +95,7 @@ var (
 	ErrDistributedPrefixHashTagRequired = errors.New("tablecache distributed prefix hash tag required")
 	// ErrEntryKeyOutOfScope 表示加载器返回了不属于当前缓存目标管理范围的写入 key。
 	ErrEntryKeyOutOfScope = errors.New("tablecache entry key out of target scope")
-	// ErrRefreshInvalidated 表示刷新期间发生显式删除，当前刷新结果已失效。
+	// ErrRefreshInvalidated 表示删除代际变化、丢失或初始快照不完整，本次结果禁止提交。
 	ErrRefreshInvalidated = errors.New("tablecache refresh invalidated")
 	// ErrScanFallbackDisabled 表示 DeleteByPrefix 需要降级 SCAN，但当前配置禁止降级。
 	ErrScanFallbackDisabled = errors.New("tablecache scan fallback disabled")
@@ -116,15 +115,8 @@ var (
 	ErrRedisTopologyUnsupported = errors.New("tablecache redis topology unsupported")
 	// ErrMarkerReplaceUnsupported 表示 Store 不支持 marker 与旧缓存的安全切换。
 	ErrMarkerReplaceUnsupported = errors.New("tablecache marker replace unsupported")
-	// errPrefixRefreshBusy 表示当前单 key 刷新遇到同前缀全量刷新，应等待后重试。
+	// errPrefixRefreshBusy 表示前缀刷新代际变化或丢失，本次快照须等待后重新回源。
 	errPrefixRefreshBusy = errors.New("tablecache prefix refresh busy")
-)
-
-var (
-	// lockValueFallbackSeq 在系统随机源失败时保证同进程 owner 标识不重复。
-	lockValueFallbackSeq atomic.Uint64
-	// lockValueFallbackSeed 隔离不同主机和进程的随机源失败路径。
-	lockValueFallbackSeed = fallbackLockValueSeed()
 )
 
 // Option 表示 Manager 的可选配置。
@@ -132,16 +124,16 @@ type Option func(*Manager)
 
 // Manager 管理一组表数据缓存目标，负责刷新、锁保护、TTL 抖动与空值占位。
 type Manager struct {
-	store                   Store                // store 是底层缓存存储适配器
-	targets                 map[string]Target    // targets 按目标 Index 保存缓存配置，key 为业务声明的唯一索引，value 为已归一化目标
+	store                   Store                // store 承接缓存与锁操作，连接生命周期由调用方管理
+	targets                 map[string]Target    // targets 按唯一 Index 保存归一化配置，构造完成后只读
 	ordered                 []Target             // ordered 保留配置顺序，便于列表展示和批量刷新
 	fixedKeys               map[string]Target    // fixedKeys 按实际 Redis key 保存固定目标，key 为带命名空间后的完整缓存 key
-	prefixTargets           []Target             // prefixTargets 仅包含前缀型目标，并按 key 长度降序排列以确保最长前缀优先
+	prefixTargets           []Target             // prefixTargets 按 key 长度降序匹配前缀，注册时拒绝范围重叠
 	prefixTargetsM          map[string]Target    // prefixTargetsM 按实际 Redis 前缀保存前缀目标，key 为带命名空间后的缓存前缀
 	keyPrefix               string               // keyPrefix 是业务缓存 key 命名空间前缀，避免误删或覆盖非托管 Redis key
-	lockTTL                 time.Duration        // lockTTL 是缓存重建锁持有时间
+	lockTTL                 time.Duration        // lockTTL 是每次获取或续期后生效的锁租约
 	waitStep                time.Duration        // waitStep 是等待其它实例重建时的轮询间隔
-	waitTimes               int                  // waitTimes 是等待其它实例重建的最大次数
+	waitTimes               int                  // waitTimes 包含首次立即检查，最后一次失败后不再休眠
 	waitConfigured          bool                 // waitConfigured 标识是否显式配置了等待策略
 	emptyMarker             string               // emptyMarker 是空值缓存占位内容
 	emptyTTL                time.Duration        // emptyTTL 是空值缓存默认过期时间
@@ -149,31 +141,31 @@ type Manager struct {
 	prefixDeleteConcurrency int                  // prefixDeleteConcurrency 是 DeleteByPrefix 同时扫描删除的 pattern 数，用于大 keyspace 下缩短清理耗时
 	allowScanFallback       bool                 // allowScanFallback 表示索引不可用时是否允许降级全库 SCAN
 	lockRenew               time.Duration        // lockRenew 是缓存重建锁续期间隔，0 表示按 lockTTL 自动计算
-	resultTTL               time.Duration        // resultTTL 是重建完成元信息保留时间
+	resultTTL               time.Duration        // resultTTL 是完成 owner 的保留时间，用于共享不写空占位的刷新结果
 	prefixEpochTTL          time.Duration        // prefixEpochTTL 是前缀全量刷新代际元信息保留时间
 	prefixKeyIndex          bool                 // prefixKeyIndex 表示是否启用前缀 key 索引，用于大 keyspace 下优先绕开全库 SCAN
-	prefixKeyIndexTTL       time.Duration        // prefixKeyIndexTTL 是前缀 key 索引和可信标记的保留时间，过期后自动降级扫描
-	loaderTTL               time.Duration        // loaderTTL 是默认 Loader 最长执行时间
-	loaderConcurrency       int                  // loaderConcurrency 是全局 Loader 并发上限
+	prefixKeyIndexTTL       time.Duration        // prefixKeyIndexTTL 是索引及可信标记的保留时间，过期后按 allowScanFallback 决定删除方式
+	loaderTTL               time.Duration        // loaderTTL 是默认回源预算，包含等待并发槽的时间
+	loaderConcurrency       int                  // loaderConcurrency 限制本 Manager 内所有目标的同时回源数
 	loaderSlots             chan struct{}        // loaderSlots 控制不同 key 回源总并发，避免随机 miss 压垮数据源
 	ctxPolicy               RebuildContextPolicy // ctxPolicy 是缓存重建上下文取消策略
 	concurrency             int                  // concurrency 是批量刷新并发度
 	redactLogKeys           bool                 // redactLogKeys 表示事件日志中 key/prefix 类字段只输出摘要
 	logger                  Logger               // logger 是可选日志适配器
 	metrics                 Metrics              // metrics 是可选运行指标记录器
-	decoder                 Decoder              // decoder 是缓存读取反序列化函数
-	group                   singleflight.Group   // group 合并进程内相同 key 的并发刷新请求
+	decoder                 Decoder              // decoder 默认按 JSON 解码；String 读取到 *string 时直接赋值
+	group                   singleflight.Group   // group 仅合并同 key、字段集合和刷新语义的请求，单次配置覆盖会隔离
 }
 
 // refreshOptions 表示一次刷新执行过程中的内部控制项。
 type refreshOptions struct {
 	requested           bool                  // requested 表示当前刷新不是 RefreshAll，可按目标配置提交空值 marker
 	missTriggered       bool                  // missTriggered 表示刷新前已发生 miss，拿锁后必须二次检查缓存
-	lookupTarget        Target                // lookupTarget 保留注册目标的读取语义，不受本次写 marker 开关覆盖
+	lookupTarget        Target                // lookupTarget 同时识别注册配置或本次覆盖允许的空占位，关闭写入不忽略已有占位
 	observedResult      string                // observedResult 是初次读取前看到的同语义完成 owner
-	observedResultReady bool                  // observedResultReady 表示初次读取前完成标记存在
-	contextPolicy       *RebuildContextPolicy // contextPolicy 表示本次刷新是否覆盖默认上下文取消策略
-	flightToken         string                // flightToken 隔离带单次覆盖项的刷新，避免复用其它调用语义
+	observedResultReady bool                  // observedResultReady 区分完成标记不存在与标记值为空
+	contextPolicy       *RebuildContextPolicy // contextPolicy 为 nil 时沿用 Manager 的取消策略
+	flightToken         string                // flightToken 非空时隔离本地 flight，并禁用跨实例完成标记共享
 }
 
 // refreshEpochSnapshot 表示刷新启动时看到的删除/前缀代际，用于写回前识别显式删除或全量刷新交错。
@@ -187,13 +179,13 @@ type refreshEpochSnapshot struct {
 type waitRebuildOutcome int
 
 const (
-	// waitRebuildReady 表示当前请求依赖的数据已被其它实例准备好，可直接返回。
+	// waitRebuildReady 表示同语义 owner 已完成刷新，成功空结果仍可能没有业务 key。
 	waitRebuildReady waitRebuildOutcome = iota + 1
-	// waitRebuildRetry 表示当前锁域已释放，但目标 key 仍未就绪，应重新尝试抢锁。
+	// waitRebuildRetry 表示锁已释放但没有匹配的完成标记，需要重新抢锁。
 	waitRebuildRetry
 )
 
-// NewManager 创建通用表缓存管理器。
+// NewManager 校验并注册全部目标，返回后配置只读，可由多个 goroutine 共用。
 func NewManager(store Store, targets []Target, opts ...Option) (*Manager, error) {
 	if isNilInterface(store) {
 		return nil, errors.Errorf("tablecache store不能为空")
@@ -296,7 +288,7 @@ func WithKeyPrefix(prefix string) Option {
 	}
 }
 
-// WithLockTTL 设置缓存重建锁持有时间。
+// WithLockTTL 设置每次获取或续期的锁租约，零值保留默认配置。
 func WithLockTTL(ttl time.Duration) Option {
 	return func(manager *Manager) {
 		if ttl != 0 {
@@ -305,7 +297,7 @@ func WithLockTTL(ttl time.Duration) Option {
 	}
 }
 
-// WithLockRenewInterval 设置缓存重建锁续期间隔。
+// WithLockRenewInterval 设置续期间隔，零值按锁租约的三分之一计算且不低于 10ms。
 func WithLockRenewInterval(interval time.Duration) Option {
 	return func(manager *Manager) {
 		manager.lockRenew = interval
@@ -331,7 +323,7 @@ func WithPrefixEpochTTL(ttl time.Duration) Option {
 }
 
 // WithPrefixKeyIndex 设置是否启用前缀 key 索引。
-// 启用后 Manager 会在前缀目标写入时维护索引，并在 DeleteByPrefix 时优先按索引删除；降级 SCAN 仍要求 Store 实现 GuardedPatternStore。
+// 启用后前缀写入先维护索引；降级 SCAN 还需 WithScanFallback(true) 和 GuardedPatternStore 支持。
 func WithPrefixKeyIndex(enabled bool) Option {
 	return func(manager *Manager) {
 		manager.prefixKeyIndex = enabled
@@ -339,7 +331,7 @@ func WithPrefixKeyIndex(enabled bool) Option {
 }
 
 // WithPrefixKeyIndexTTL 设置前缀 key 索引与可信标记的保留时间。
-// TTL 过短会让删除更容易降级到 SCAN；TTL 过长会保留更多可能已过期的成员，建议按业务缓存最长 TTL 配置。
+// 过期会撤销索引可信度；未允许降级 SCAN 时，删除返回 ErrScanFallbackDisabled。
 func WithPrefixKeyIndexTTL(ttl time.Duration) Option {
 	return func(manager *Manager) {
 		if ttl != 0 {
@@ -348,7 +340,7 @@ func WithPrefixKeyIndexTTL(ttl time.Duration) Option {
 	}
 }
 
-// WithLoaderTimeout 设置默认 Loader 超时时间。
+// WithLoaderTimeout 设置等待并发槽和回源共用的超时，零值保留默认配置。
 func WithLoaderTimeout(timeout time.Duration) Option {
 	return func(manager *Manager) {
 		if timeout != 0 {
@@ -408,7 +400,7 @@ func WithEmptyMarker(marker string, ttl time.Duration) Option {
 	}
 }
 
-// WithScanCount 设置前缀缓存清理时的 Redis SCAN count。
+// WithScanCount 设置前缀清理的 SCAN COUNT 提示值，Redis 不保证每轮恰好返回该数量。
 func WithScanCount(count int64) Option {
 	return func(manager *Manager) {
 		if count != 0 {
@@ -497,18 +489,9 @@ func (m *Manager) Items() []Item {
 // IsFixedKey 判断 key 是否为固定内置缓存 key，模板和前缀型 key 不纳入固定 key。
 func (m *Manager) IsFixedKey(key string) bool {
 	key = m.withKeyPrefix(key)
-	if key == "" {
-		return false
-	}
-	for _, target := range m.ordered {
-		if strings.HasSuffix(target.Key, ":") {
-			continue
-		}
-		if target.Key == key {
-			return true
-		}
-	}
-	return false
+	// 注册阶段已经将固定 key 与前缀目标分开，查询无需再次遍历和分类。
+	_, ok := m.fixedKeys[key]
+	return ok
 }
 
 // RefreshAll 刷新全部允许批量重建的缓存目标。
@@ -523,7 +506,7 @@ func (m *Manager) RefreshAllDetailed(ctx context.Context) []RefreshBatchResult {
 	return results
 }
 
-// RefreshAllWithSummary 刷新全部允许批量重建的缓存目标，并返回汇总信息与聚合错误。
+// RefreshAllWithSummary 按注册顺序返回结果，单项失败仍继续执行其余允许批量重建的目标。
 func (m *Manager) RefreshAllWithSummary(ctx context.Context) ([]RefreshBatchResult, RefreshBatchSummary, error) {
 	targets := make([]Target, 0, len(m.ordered))
 	for _, target := range m.ordered {
@@ -534,18 +517,21 @@ func (m *Manager) RefreshAllWithSummary(ctx context.Context) ([]RefreshBatchResu
 	}
 	results := make([]RefreshBatchResult, len(targets))
 	group, groupCtx := errgroup.WithContext(ctx)
-	if len(targets) > 0 {
-		group.SetLimit(min(m.refreshConcurrency(), len(targets)))
-	}
-	for index, target := range targets {
-		index := index
-		target := target
+	// worker 完成一项后领取下一索引并独占原结果槽，慢 Loader 不阻塞其它目标的调度。
+	var next atomic.Int64
+	for range min(m.refreshConcurrency(), len(targets)) {
 		group.Go(func() error {
-			results[index] = RefreshBatchResult{
-				Key:   target.Key,
-				Error: m.refreshWithSingleflight(groupCtx, target, target.Key, nil, refreshOptions{requested: false}),
+			for {
+				index := int(next.Add(1) - 1)
+				if index >= len(targets) {
+					return nil
+				}
+				target := targets[index]
+				results[index] = RefreshBatchResult{
+					Key:   target.Key,
+					Error: m.refreshWithSingleflight(groupCtx, target, target.Key, nil, refreshOptions{requested: false}),
+				}
 			}
-			return nil
 		})
 	}
 	_ = group.Wait()
@@ -582,7 +568,7 @@ func (m *Manager) RefreshByKeysDetailed(ctx context.Context, keys []string) []Re
 	return results
 }
 
-// RefreshByKeysWithSummary 批量刷新多个缓存 key，并返回汇总信息与聚合错误。
+// RefreshByKeysWithSummary 忽略空 key 并按首次出现顺序去重，逐项执行后汇总错误。
 func (m *Manager) RefreshByKeysWithSummary(ctx context.Context, keys []string) ([]RefreshBatchResult, RefreshBatchSummary, error) {
 	seen := make(map[string]struct{}, len(keys))
 	uniqueKeys := make([]string, 0, len(keys))
@@ -599,18 +585,21 @@ func (m *Manager) RefreshByKeysWithSummary(ctx context.Context, keys []string) (
 	}
 	results := make([]RefreshBatchResult, len(uniqueKeys))
 	group, groupCtx := errgroup.WithContext(ctx)
-	if len(uniqueKeys) > 0 {
-		group.SetLimit(min(m.refreshConcurrency(), len(uniqueKeys)))
-	}
-	for index, key := range uniqueKeys {
-		index := index
-		key := key
+	// 固定数量的 worker 按原索引独占结果槽，单项失败后继续领取。
+	var next atomic.Int64
+	for range min(m.refreshConcurrency(), len(uniqueKeys)) {
 		group.Go(func() error {
-			results[index] = RefreshBatchResult{
-				Key:   key,
-				Error: m.RefreshByKey(groupCtx, key),
+			for {
+				index := int(next.Add(1) - 1)
+				if index >= len(uniqueKeys) {
+					return nil
+				}
+				key := uniqueKeys[index]
+				results[index] = RefreshBatchResult{
+					Key:   key,
+					Error: m.RefreshByKey(groupCtx, key),
+				}
 			}
-			return nil
 		})
 	}
 	_ = group.Wait()
@@ -623,7 +612,7 @@ func (m *Manager) RefreshByKeysWithSummary(ctx context.Context, keys []string) (
 	return results, summary, nil
 }
 
-// Get 从缓存读取指定 key，并把缓存值反序列化到 dest。
+// Get 将命中值解码到 dest，dest 为 nil 时只查询状态；空占位和未命中均返回 false。
 func (m *Manager) Get(ctx context.Context, key string, dest any) (bool, error) {
 	result, err := m.GetState(ctx, key, dest)
 	if err != nil {
@@ -676,7 +665,7 @@ func (m *Manager) LoadThroughBatch(ctx context.Context, items []LoadThroughItem)
 	return m.LoadThroughBatchWithBatchOptions(ctx, items, LoadThroughBatchOptions{})
 }
 
-// LoadThroughBatchWithBatchOptions 批量执行读穿缓存，并支持批次级默认参数和并发度覆盖。
+// LoadThroughBatchWithBatchOptions 按输入顺序保留逐项结果，条目配置覆盖批次默认值且失败不取消其余项。
 func (m *Manager) LoadThroughBatchWithBatchOptions(ctx context.Context, items []LoadThroughItem, options LoadThroughBatchOptions) []LoadThroughBatchResult {
 	results := make([]LoadThroughBatchResult, len(items))
 	if options.Concurrency < 0 || options.Concurrency > maxWorkerConcurrency {
@@ -687,22 +676,26 @@ func (m *Manager) LoadThroughBatchWithBatchOptions(ctx context.Context, items []
 		return results
 	}
 	var group errgroup.Group
-	if len(items) > 0 {
-		group.SetLimit(min(m.resolveBatchConcurrency(options.Concurrency), len(items)))
-	}
-	for index, item := range items {
-		index := index
-		item := item
+	// 有界 worker 复用原结果槽，原子领取保证每项只执行一次。
+	var next atomic.Int64
+	for range min(m.resolveBatchConcurrency(options.Concurrency), len(items)) {
 		group.Go(func() error {
-			key := strings.TrimSpace(item.Key)
-			loadOptions := m.mergeBatchLoadThroughOptions(options.DefaultOptions, item.Options)
-			result, err := m.LoadThroughWithOptions(ctx, key, item.Dest, loadOptions)
-			results[index] = LoadThroughBatchResult{
-				Key:          key,
-				LookupResult: result,
-				Error:        err,
+			for {
+				index := int(next.Add(1) - 1)
+				if index >= len(items) {
+					return nil
+				}
+				item := items[index]
+				key := strings.TrimSpace(item.Key)
+				loadOptions := m.mergeBatchLoadThroughOptions(options.DefaultOptions, item.Options)
+				// 取消由条目自身策略判断；不能在调度层跳过配置了 IgnoreCancel 的条目。
+				result, err := m.LoadThroughWithOptions(ctx, key, item.Dest, loadOptions)
+				results[index] = LoadThroughBatchResult{
+					Key:          key,
+					LookupResult: result,
+					Error:        err,
+				}
 			}
-			return nil
 		})
 	}
 	_ = group.Wait()
@@ -746,7 +739,6 @@ func (m *Manager) DeleteByKey(ctx context.Context, key string) error {
 			}
 			return m.deleteTargetKeys(
 				commitCtx,
-				target,
 				guards,
 				key,
 				m.emptyKey(key),
@@ -760,7 +752,7 @@ func (m *Manager) DeleteByKey(ctx context.Context, key string) error {
 	})
 }
 
-// DeleteByPrefix 删除指定 Redis key 前缀下的所有缓存。
+// DeleteByPrefix 只接受已注册的完整物理前缀，删除前推进代际以阻止旧刷新写回。
 func (m *Manager) DeleteByPrefix(ctx context.Context, prefix string) error {
 	prefix = strings.TrimSpace(prefix)
 	if prefix == "" {
@@ -787,7 +779,7 @@ func (m *Manager) DeleteByPrefix(ctx context.Context, prefix string) error {
 
 // deleteByPrefixUnlocked 执行前缀删除本体；调用方负责处理外部删除与刷新之间的互斥和代际标记。
 func (m *Manager) deleteByPrefixUnlocked(ctx context.Context, target Target, guards []LockGuard) error {
-	// indexCount/indexed/indexErr 表示索引快路径的删除结果；indexed=false 时说明索引未可信，应继续降级 SCAN。
+	// indexed=false 说明没有可信索引，是否继续扫描由 allowScanFallback 决定。
 	indexCount, indexed, indexErr := m.deletePrefixByIndex(ctx, target, guards)
 	if indexErr != nil {
 		return errors.Tag(indexErr)
@@ -803,29 +795,26 @@ func (m *Manager) deleteByPrefixUnlocked(ctx context.Context, target Target, gua
 	m.logWarnEvent("prefix_scan_fallback", target.Index, target.Key)
 	// patterns 覆盖业务缓存 key 与 tablecache 内部元信息 key，并对 Redis glob 字符做字面量转义。
 	patterns := m.prefixDeletePatterns(target)
-	// totalCount 汇总所有 pattern 实际扫描删除的 key 数，用于指标观察大前缀清理规模。
+	// 索引尾部验信失败前可能已删除部分 key；整次成功后合并索引与 SCAN 的实际数量。
 	totalCount, deleteErr := m.deletePrefixPatterns(ctx, patterns, guards)
 	if deleteErr != nil {
 		return errors.Tag(deleteErr)
 	}
-	m.recordPrefixDelete(ctx, target.Index, target.Key, totalCount)
+	m.recordPrefixDelete(ctx, target.Index, target.Key, indexCount+totalCount)
 	return nil
 }
 
-// deletePrefixPatterns 删除 DeleteByPrefix 需要覆盖的业务 key 与内部元信息 pattern。
-// 并发度为 1 时保持串行，降低 Redis 扫描压力；并发度大于 1 时用于缩短大 keyspace 下多类元信息清理耗时。
+// deletePrefixPatterns 汇总成功 pattern 的删除量，失败 pattern 可能已部分删除。
 func (m *Manager) deletePrefixPatterns(ctx context.Context, patterns []string, guards []LockGuard) (int64, error) {
 	store, ok := m.store.(GuardedPatternStore)
 	if !ok {
 		return 0, errors.Wrapf(ErrPrefixDeleteUnsupported, "Store不支持带锁校验的前缀删除")
 	}
-	// concurrency 来自 Manager 配置，表示允许同时推进的 pattern 数；非法值会被收敛到默认保守值。
 	concurrency := m.prefixDeleteConcurrencyValue()
+	// 默认串行扫描，避免一次前缀删除同时占用多组 Redis 扫描资源。
 	if concurrency <= 1 || len(patterns) <= 1 {
-		// totalCount 是串行删除累计值，出现错误时连同已完成数量一起返回，便于调用方日志排障。
 		var totalCount int64
 		for _, pattern := range patterns {
-			// 串行分支用于默认线上策略：每次只让一个 pattern 推进 SCAN，避免清理操作争抢 Redis 主线程。
 			count, err := store.DeletePatternGuarded(ctx, pattern, m.scanCount, guards)
 			if err != nil {
 				return totalCount, errors.Wrapf(err, "删除前缀缓存pattern[%s]失败", pattern)
@@ -834,16 +823,13 @@ func (m *Manager) deletePrefixPatterns(ctx context.Context, patterns []string, g
 		}
 		return totalCount, nil
 	}
-	// totalCount 使用原子计数聚合多 goroutine 删除结果，避免并发 pattern 完成顺序不确定造成数据竞争。
+	// 并行扫描只累计成功返回的删除量。
 	var totalCount atomic.Int64
-	// groupCtx 会在任一 pattern 删除失败时取消其它扫描任务，避免故障场景继续施压 Redis。
+	// 首个扫描失败即取消其余扫描，避免故障期间继续施压 Redis。
 	group, groupCtx := errgroup.WithContext(ctx)
 	group.SetLimit(min(concurrency, len(patterns)))
 	for _, pattern := range patterns {
-		// pattern 是当前 goroutine 独立持有的删除表达式，避免闭包捕获循环变量导致误删或漏删。
-		pattern := pattern
 		group.Go(func() error {
-			// 并发分支只并发不同 pattern，每个 pattern 内部仍由 Store 决定如何安全推进 Redis SCAN。
 			count, err := store.DeletePatternGuarded(groupCtx, pattern, m.scanCount, guards)
 			if err != nil {
 				return errors.Wrapf(err, "删除前缀缓存pattern[%s]失败", pattern)
@@ -868,12 +854,13 @@ func (m *Manager) prefixDeleteConcurrencyValue() int {
 
 // deletePrefixByIndex 在索引可信时按前缀 key 索引删除，避免 Redis keyspace 特别大时执行全库 SCAN。
 func (m *Manager) deletePrefixByIndex(ctx context.Context, target Target, guards []LockGuard) (int64, bool, error) {
-	store, ok := m.prefixIndexStore() // store 是当前底层 Store 的索引能力，缺失时表示必须走 SCAN 降级路径
+	store, ok := m.prefixIndexStore()
 	if !ok || !m.isPrefixTarget(target) {
 		return 0, false, nil
 	}
-	readyKey := m.prefixIndexReadyKey(target) // readyKey 表示该前缀索引已覆盖一次完整全量刷新，可作为 DeleteByPrefix 快路径依据
-	indexKey := m.prefixIndexKey(target)      // indexKey 表示该前缀目标维护的真实 key 成员集合
+	// ready 只表明曾完成全量刷新；索引入口存在后，Store 仍须验证成员完整性。
+	readyKey := m.prefixIndexReadyKey(target)
+	indexKey := m.prefixIndexKey(target)
 	existsMap, err := m.store.ExistsMulti(ctx, readyKey, indexKey)
 	if err != nil {
 		return 0, false, errors.Tag(err)
@@ -887,22 +874,23 @@ func (m *Manager) deletePrefixByIndex(ctx context.Context, target Target, guards
 		}
 		return 0, false, nil
 	}
-	count, err := store.DeletePrefixIndexKeys(ctx, indexKey, m.scanCount, guards) // count 表示索引集合中被尝试删除的成员数量
+	// 前缀提交锁覆盖遍历和尾部验信；Store 只计实际删除数，失败也可能已删除部分 key。
+	count, err := store.DeletePrefixIndexKeys(ctx, indexKey, m.scanCount, guards)
 	if err != nil {
 		if errors.Is(err, ErrPrefixIndexUntrusted) {
 			if deleteErr := m.applyStoreMutation(ctx, StoreMutation{Guards: guards, DeleteKeys: []string{readyKey}}); deleteErr != nil {
 				return 0, false, errors.Tag(deleteErr)
 			}
-			return 0, false, nil
+			return count, false, nil
 		}
 		return count, true, errors.Wrapf(err, "按前缀索引删除缓存失败 index=%s", target.Index)
 	}
 	return count, true, nil
 }
 
-// deleteTargetKeys 删除某个目标关联的真实 Redis key；前缀索引保持安全超集并按TTL自然收敛。
-func (m *Manager) deleteTargetKeys(ctx context.Context, target Target, guards []LockGuard, keys ...string) error {
-	cleanKeys := cleanRedisKeys(keys) // cleanKeys 表示本次实际需要删除的业务或元信息 key
+// deleteTargetKeys 删除业务或元信息 key 时保留索引登记，避免覆盖并发写入的登记。
+func (m *Manager) deleteTargetKeys(ctx context.Context, guards []LockGuard, keys ...string) error {
+	cleanKeys := cleanRedisKeys(keys)
 	if len(cleanKeys) == 0 {
 		return nil
 	}
@@ -923,7 +911,7 @@ func (m *Manager) prefixIndexMutation(target Target, keys []string, ttl time.Dur
 	if !m.prefixKeyIndex || !m.allowsPrefixMutation(target) {
 		return PrefixIndexMutation{}, false
 	}
-	cleanKeys := cleanRedisKeys(keys) // cleanKeys 表示需要写入索引集合的真实 Redis key 成员
+	cleanKeys := cleanRedisKeys(keys)
 	if len(cleanKeys) == 0 {
 		return PrefixIndexMutation{}, false
 	}
@@ -934,7 +922,7 @@ func (m *Manager) prefixIndexMutation(target Target, keys []string, ttl time.Dur
 	}, true
 }
 
-// markPrefixIndexReady 在前缀全量刷新成功后写入可信标记，后续 DeleteByPrefix 才能安全使用索引快路径。
+// markPrefixIndexReady 写入全量刷新完成标记，删除前仍由 Store 验证索引完整性。
 func (m *Manager) markPrefixIndexReady(ctx context.Context, target Target, key string, guards []LockGuard) error {
 	if !m.prefixKeyIndex || !m.isPrefixTarget(target) || key != target.Key {
 		return nil
@@ -953,12 +941,12 @@ func (m *Manager) markPrefixIndexReady(ctx context.Context, target Target, key s
 	})
 }
 
-// prefixIndexStore 返回当前 Store 的前缀索引能力；未实现时仅可通过 GuardedPatternStore 回退到 SCAN。
+// prefixIndexStore 返回可选索引能力；关闭索引或 Store 未实现时返回 false。
 func (m *Manager) prefixIndexStore() (PrefixIndexStore, bool) {
 	if !m.prefixKeyIndex || m.store == nil {
 		return nil, false
 	}
-	store, ok := m.store.(PrefixIndexStore) // store 是可选索引接口实现；ok=false 时使用 SCAN 删除
+	store, ok := m.store.(PrefixIndexStore)
 	return store, ok
 }
 
@@ -991,7 +979,7 @@ func (m *Manager) validateStrongPrefixOperation(ctx context.Context, target Targ
 	return nil
 }
 
-// prefixIndexKey 返回前缀目标的 key 索引集合名，集合成员为该目标管理的业务 key 与内部元信息 key。
+// prefixIndexKey 返回前缀索引入口，RedisStore 将其用作 manifest 并派生活跃位图及成员分片。
 func (m *Manager) prefixIndexKey(target Target) string {
 	if hasRedisClusterHashTag(target.Key) {
 		return tablecacheMetaKey("pidx", target.Key)
@@ -999,15 +987,15 @@ func (m *Manager) prefixIndexKey(target Target) string {
 	return metaKeyRoot + ":pidx:" + target.Key
 }
 
-// prefixIndexReadyKey 返回前缀索引可信标记 key；只有完成一次全量刷新后该标记才会存在。
+// prefixIndexReadyKey 使用独立角色前缀，避免 manifest 与另一命名空间的完成标记重名。
 func (m *Manager) prefixIndexReadyKey(target Target) string {
 	if hasRedisClusterHashTag(target.Key) {
-		return tablecacheMetaKey("pidx:ready", target.Key)
+		return tablecacheMetaKey("pidx_ready", target.Key)
 	}
-	return metaKeyRoot + ":pidx:ready:" + target.Key
+	return metaKeyRoot + ":pidx_ready:" + target.Key
 }
 
-// getOrRefresh 统一封装读取、按需回源、回填和返回结果的完整链路。
+// getOrRefresh 仅对物理 key 的真实 miss 回源，逻辑 key 保持只读语义。
 func (m *Manager) getOrRefresh(ctx context.Context, key string, dest any, options LoadThroughOptions) (LookupResult, error) {
 	target, params, err := m.resolveForRead(key, options.Fields)
 	if err != nil {
@@ -1018,6 +1006,7 @@ func (m *Manager) getOrRefresh(ctx context.Context, key string, dest any, option
 	}
 	effectiveTarget := m.mergeLoadThroughTarget(target, options)
 	lookupTarget := target
+	// 本次禁止写空占位时仍识别注册配置允许的旧占位，避免重复回源。
 	lookupTarget.AllowEmptyMarker = target.AllowEmptyMarker || effectiveTarget.AllowEmptyMarker
 	if err := m.validateFieldsRequest(lookupTarget, params.Key, params.Fields); err != nil {
 		return LookupResult{}, errors.Tag(err)
@@ -1029,13 +1018,10 @@ func (m *Manager) getOrRefresh(ctx context.Context, key string, dest any, option
 		contextPolicy: options.ContextPolicy,
 	}
 	isolatedFlight := hasLoadThroughOverride(options)
-	if isolatedFlight {
-		// 非空占位只负责让公共 result key 保持关闭；真正的随机 flight token 延迟到 miss 后生成。
-		refreshOptions.flightToken = "isolated"
-	}
-	resultKey := m.refreshResultKey(params.Key, params.Fields, refreshOptions)
 	var result LookupResult
-	if resultKey != "" && !effectiveTarget.AllowEmptyMarker {
+	if !effectiveTarget.AllowEmptyMarker && !isolatedFlight {
+		// 只有共享空结果的读穿需要初读代际；其余命中路径不构造未使用的元信息 key。
+		resultKey := m.refreshResultKey(params.Key, params.Fields, refreshOptions)
 		result, refreshOptions.observedResult, refreshOptions.observedResultReady, err = m.lookupRefreshSnapshot(ctx, lookupTarget, params, dest, resultKey)
 	} else {
 		result, err = m.lookup(ctx, lookupTarget, params, dest)
@@ -1048,11 +1034,16 @@ func (m *Manager) getOrRefresh(ctx context.Context, key string, dest any, option
 		return result, nil
 	}
 	if err := m.requireKeyPrefix(key); err != nil {
+		// 逻辑 key 可读取命中值，但不能通过读穿隐式获得写入权限。
 		m.recordLookupState(ctx, lookupTarget.Index, result.State)
 		return result, nil
 	}
 	if isolatedFlight {
 		refreshOptions.flightToken = newLockValue()
+	}
+	// 取消后调用可先于后台 flight 返回；异步刷新不能继续持有调用方可复用的策略指针。
+	if options.ContextPolicy != nil {
+		refreshOptions.contextPolicy = new(*options.ContextPolicy)
 	}
 	m.recordLookupRefreshTriggered(ctx, effectiveTarget.Index)
 	if err := m.refreshWithSingleflight(ctx, effectiveTarget, params.Key, params.Fields, refreshOptions); err != nil {
@@ -1083,7 +1074,7 @@ func (m *Manager) mergeLoadThroughTarget(target Target, options LoadThroughOptio
 	return target
 }
 
-// mergeBatchLoadThroughOptions 合并批次级默认读穿参数和条目级参数，条目级配置优先。
+// mergeBatchLoadThroughOptions 只用条目中显式设置的值覆盖批次默认值，空 Fields 继承默认字段。
 func (m *Manager) mergeBatchLoadThroughOptions(defaultOptions LoadThroughOptions, itemOptions LoadThroughOptions) LoadThroughOptions {
 	merged := defaultOptions
 	if len(itemOptions.Fields) > 0 {
@@ -1104,7 +1095,7 @@ func (m *Manager) mergeBatchLoadThroughOptions(defaultOptions LoadThroughOptions
 	return merged
 }
 
-// refreshWithSingleflight 合并同一进程内相同 key 的并发刷新请求。
+// refreshWithSingleflight 合并同语义刷新，waiter 取消只退出自身等待，不终止 leader。
 func (m *Manager) refreshWithSingleflight(ctx context.Context, target Target, key string, fields []string, options refreshOptions) error {
 	flightKey := "refresh:" + m.refreshRequestName(key, fields, options)
 	waitCtx := ctx
@@ -1114,6 +1105,7 @@ func (m *Manager) refreshWithSingleflight(ctx context.Context, target Target, ke
 	for {
 		result := m.group.DoChan(flightKey, func() (any, error) {
 			err := m.refreshTarget(waitCtx, target, key, fields, options)
+			// 独立返回 leader 的调用方取消状态，避免把 Loader 自身超时当成可重试取消。
 			return waitCtx.Err(), err
 		})
 		select {
@@ -1161,13 +1153,13 @@ func (m *Manager) refreshTarget(ctx context.Context, target Target, key string, 
 		if err := refreshCtx.Err(); err != nil {
 			return errors.Tag(err)
 		}
-		lockName, lockKey, lockValue, observedOwner, locked, err := m.acquireRefreshLock(refreshCtx, target, key)
+		lockName, lockKey, lockValue, observedOwner, locked, err := m.acquireRefreshLock(refreshCtx, key)
 		if err != nil {
 			return errors.Tag(err)
 		}
 		if !locked {
 			m.recordLockFailed(ctx, target.Index)
-			outcome, waitErr := m.waitRefreshRebuilt(refreshCtx, target, key, lockName, resultKey, observedOwner)
+			outcome, waitErr := m.waitRebuilt(refreshCtx, target, key, lockName, resultKey, observedOwner)
 			if waitErr != nil {
 				metricResult = "wait_error"
 				return errors.Tag(waitErr)
@@ -1185,7 +1177,7 @@ func (m *Manager) refreshTarget(ctx context.Context, target Target, key string, 
 		if errors.Is(err, errPrefixRefreshBusy) {
 			m.recordPrefixRetry(ctx, target.Index)
 			m.logInfoEvent("prefix_retry", target.Index, key, "lock_name", lockName)
-			// 避免在前缀全量刷新期间 tight loop 自旋抢锁，对 Redis 与 CPU 造成无意义压力。
+			// 重试前等待，避免代际持续变化时反复抢锁并立即回源。
 			if err := waitWithContext(refreshCtx, m.waitDelay(target, 0)); err != nil {
 				return errors.Tag(err)
 			}
@@ -1207,7 +1199,7 @@ func (m *Manager) refreshTarget(ctx context.Context, target Target, key string, 
 	}
 }
 
-// buildRefreshContext 构建带完整操作预算的刷新上下文，IgnoreCancel 只忽略调用方取消，不移除内部截止时间。
+// buildRefreshContext 为一轮 flight 设置锁等待和重试预算，IgnoreCancel 不移除内部截止时间。
 func (m *Manager) buildRefreshContext(ctx context.Context, target Target, override *RebuildContextPolicy) (context.Context, context.CancelFunc) {
 	baseCtx := ctx
 	if m.effectiveRebuildContextPolicy(override) == RebuildContextIgnoreCancel {
@@ -1216,9 +1208,9 @@ func (m *Manager) buildRefreshContext(ctx context.Context, target Target, overri
 	return context.WithTimeout(baseCtx, m.refreshOperationTimeout(target))
 }
 
-// acquireRefreshLock 为当前刷新请求申请分布式锁，并返回锁相关元信息。
-func (m *Manager) acquireRefreshLock(ctx context.Context, target Target, key string) (string, string, string, string, bool, error) {
-	lockName := m.refreshLockName(target, key)
+// acquireRefreshLock 返回锁域、锁 key、候选 owner 和原子获取时观察到的 owner，供竞争失败者等待。
+func (m *Manager) acquireRefreshLock(ctx context.Context, key string) (string, string, string, string, bool, error) {
+	lockName := key
 	lockKey := m.lockKey(lockName)
 	lockValue := newLockValue()
 	locked, owner, err := m.store.AcquireRefreshLock(ctx, lockKey, lockValue, m.lockTTL)
@@ -1226,13 +1218,13 @@ func (m *Manager) acquireRefreshLock(ctx context.Context, target Target, key str
 }
 
 // withExclusiveRefreshLock 在与刷新相同的锁域内执行显式删除，避免删除与旧刷新写回交错。
-func (m *Manager) withExclusiveRefreshLock(ctx context.Context, target Target, key string, onWait func(), run func(lockCtx context.Context, guard LockGuard) error) error {
+func (m *Manager) withExclusiveRefreshLock(ctx context.Context, target Target, key string, onWait func(), run func(lockCtx context.Context, guard LockGuard) error) (retErr error) {
 	_, waitTimes := m.waitPolicy(target)
 	var lastErr error
 	var lastLockName string
 	waitRecorded := false
 	for i := 0; i < waitTimes; i++ {
-		lockName, lockKey, lockValue, _, locked, err := m.acquireRefreshLock(ctx, target, key)
+		lockName, lockKey, lockValue, _, locked, err := m.acquireRefreshLock(ctx, key)
 		if err != nil {
 			return errors.Tag(err)
 		}
@@ -1241,6 +1233,7 @@ func (m *Manager) withExclusiveRefreshLock(ctx context.Context, target Target, k
 			defer cancelCause(nil)
 			stopRenew := m.startLockRenew(lockCtx, lockKey, lockValue, cancelCause)
 			defer m.releaseRefreshLock(ctx, lockKey, lockValue, stopRenew)
+			defer func() { retErr = preserveRefreshLockCause(lockCtx, retErr) }()
 			if err := run(lockCtx, LockGuard{Key: lockKey, Owner: lockValue}); err != nil {
 				return errors.Tag(err)
 			}
@@ -1266,7 +1259,7 @@ func (m *Manager) withExclusiveRefreshLock(ctx context.Context, target Target, k
 	return nil
 }
 
-// withPrefixCommitLock 在前缀锁内提交单 key 变更，关闭“检查后前缀删除”的竞态窗口。
+// withPrefixCommitLock 串行化前缀代际检查、业务和完成标记的索引提交；Loader 在锁外保留成员回源并发。
 func (m *Manager) withPrefixCommitLock(ctx context.Context, target Target, recordWait bool, run func(commitCtx context.Context, guard LockGuard) error) error {
 	if !m.allowsPrefixMutation(target) {
 		return run(ctx, LockGuard{})
@@ -1289,6 +1282,7 @@ func (m *Manager) withPrefixCommitLock(ctx context.Context, target Target, recor
 		}
 	}
 	return m.withExclusiveRefreshLock(ctx, target, m.prefixCommitLockName(target), onWait, func(commitCtx context.Context, guard LockGuard) error {
+		// 关闭索引的写入无法完整登记，须先撤销其它实例可能复用的旧可信标记。
 		if !m.prefixKeyIndex {
 			if err := m.applyStoreMutation(commitCtx, StoreMutation{Guards: []LockGuard{guard}, DeleteKeys: []string{m.prefixIndexReadyKey(target)}}); err != nil {
 				return errors.Tag(err)
@@ -1298,17 +1292,13 @@ func (m *Manager) withPrefixCommitLock(ctx context.Context, target Target, recor
 	})
 }
 
-// waitRefreshRebuilt 等待其它实例完成当前 key 的缓存重建。
-func (m *Manager) waitRefreshRebuilt(ctx context.Context, target Target, key string, lockName string, resultKey string, observedOwner string) (waitRebuildOutcome, error) {
-	return m.waitRebuilt(ctx, target, key, lockName, resultKey, observedOwner)
-}
-
-// executeRefreshWithLock 在已拿到分布式锁后执行完整刷新流程。
-func (m *Manager) executeRefreshWithLock(ctx context.Context, refreshCtx context.Context, target Target, key string, fields []string, options refreshOptions, refreshGuard LockGuard, resultKey string) error {
+// executeRefreshWithLock 持有刷新锁回源，提交时再校验前缀代际和全部锁 owner。
+func (m *Manager) executeRefreshWithLock(ctx context.Context, refreshCtx context.Context, target Target, key string, fields []string, options refreshOptions, refreshGuard LockGuard, resultKey string) (retErr error) {
 	rebuildCtx, cancelCause := context.WithCancelCause(refreshCtx)
 	defer cancelCause(nil)
 	stopRenew := m.startLockRenew(rebuildCtx, refreshGuard.Key, refreshGuard.Owner, cancelCause)
 	defer m.releaseRefreshLock(ctx, refreshGuard.Key, refreshGuard.Owner, stopRenew)
+	defer func() { retErr = preserveRefreshLockCause(rebuildCtx, retErr) }()
 	if options.missTriggered {
 		if resultKey != "" {
 			currentResult, currentReady, err := m.readStringValue(rebuildCtx, resultKey)
@@ -1316,7 +1306,11 @@ func (m *Manager) executeRefreshWithLock(ctx context.Context, refreshCtx context
 				return errors.Tag(err)
 			}
 			if currentReady && (!options.observedResultReady || currentResult != options.observedResult) {
-				m.markRefreshResult(rebuildCtx, target, resultKey, refreshGuard.Owner, []LockGuard{refreshGuard})
+				// 初读后已有同语义刷新完成，即使成功结果为空也复用该轮结果。
+				m.markReusedRefreshResult(rebuildCtx, target, key, resultKey, refreshGuard, func(commitCtx context.Context) (bool, error) {
+					latestResult, ready, err := m.readStringValue(commitCtx, resultKey)
+					return ready && latestResult == currentResult, err
+				})
 				return nil
 			}
 		}
@@ -1328,18 +1322,21 @@ func (m *Manager) executeRefreshWithLock(ctx context.Context, refreshCtx context
 			if resultKey == "" {
 				return nil
 			}
-			m.markRefreshResult(rebuildCtx, target, resultKey, refreshGuard.Owner, []LockGuard{refreshGuard})
+			m.markReusedRefreshResult(rebuildCtx, target, key, resultKey, refreshGuard, func(commitCtx context.Context) (bool, error) {
+				latest, err := m.lookupWithoutMetrics(commitCtx, options.lookupTarget, m.loadParams(options.lookupTarget, key, fields))
+				return latest.State != LookupStateMiss, err
+			})
 			return nil
 		}
 	}
-	if err := m.clearRefreshResult(rebuildCtx, target, resultKey, []LockGuard{refreshGuard}); err != nil {
+	if err := m.clearRefreshResult(rebuildCtx, resultKey, []LockGuard{refreshGuard}); err != nil {
 		return errors.Tag(err)
 	}
 	epochs, err := m.prepareRefreshSnapshot(rebuildCtx, target, key, refreshGuard)
 	if err != nil {
 		return errors.Tag(err)
 	}
-	entries, wroteHiddenEmptyMarker, err := m.loadRefreshEntries(ctx, rebuildCtx, target, key, fields, options)
+	entries, writeEmptyMarker, err := m.loadRefreshEntries(ctx, rebuildCtx, target, key, fields, options)
 	if err != nil {
 		return errors.Tag(err)
 	}
@@ -1353,31 +1350,30 @@ func (m *Manager) executeRefreshWithLock(ctx context.Context, refreshCtx context
 			return errors.Tag(err)
 		}
 		if strings.HasSuffix(target.Key, ":") && key == target.Key {
-			var err error
-			epochs.prefixRefresh, err = m.advancePrefixEpoch(commitCtx, target, guards)
-			if err != nil {
+			if _, err := m.advancePrefixEpoch(commitCtx, target, guards); err != nil {
 				return errors.Tag(err)
 			}
 			if err := m.replacePrefixEntries(commitCtx, target, entries, guards); err != nil {
 				return errors.Tag(err)
 			}
 		} else {
-			if wroteHiddenEmptyMarker {
+			if writeEmptyMarker {
 				if err := m.writeRefreshEmptyMarker(commitCtx, target, key, fields, guards); err != nil {
 					return errors.Tag(err)
 				}
 				m.recordEmptyMarkerWrite(ctx, target.Index)
 			} else if len(fields) > 0 && len(entries) == 0 {
+				// 未写负缓存的空结果也须删除旧字段，保留请求范围外的 Hash 内容。
 				store := m.store.(HashFieldsStore)
 				if err := store.DeleteHashFields(commitCtx, guards, key, m.fieldsEmptyKey(key), fields); err != nil {
 					return errors.Tag(err)
 				}
 			}
-			if err := m.writeRefreshEntries(ctx, commitCtx, target, entries, fields, guards); err != nil {
+			if err := m.writeRefreshEntries(ctx, commitCtx, target, entries, guards); err != nil {
 				return errors.Tag(err)
 			}
 		}
-		return m.finalizeRefreshState(ctx, commitCtx, target, key, entries, wroteHiddenEmptyMarker, fields, resultKey, refreshGuard.Owner, guards)
+		return m.finalizeRefreshState(ctx, commitCtx, target, key, entries, writeEmptyMarker, fields, resultKey, refreshGuard.Owner, guards)
 	})
 }
 
@@ -1393,7 +1389,19 @@ func commitLockGuards(refreshGuard LockGuard, commitGuard LockGuard) []LockGuard
 	return guards
 }
 
-// ensureRefreshLockOwned 在关键写入前复核当前实例仍持有刷新锁，避免锁过期后旧 owner 继续写入脏缓存。
+// preserveRefreshLockCause 在清理上下文前补回因失锁触发的取消原因。
+func preserveRefreshLockCause(ctx context.Context, err error) error {
+	// 仅为取消补充被掩盖的失锁原因，保留其它执行结果。
+	if !errors.Is(err, context.Canceled) || errors.Is(err, ErrRefreshLockLost) {
+		return err
+	}
+	if cause := context.Cause(ctx); errors.Is(cause, ErrRefreshLockLost) {
+		return errors.Join(err, cause)
+	}
+	return err
+}
+
+// ensureRefreshLockOwned 提前探测锁丢失；探测后的竞态仍由每次 Store 提交中的 guard 阻断。
 func (m *Manager) ensureRefreshLockOwned(ctx context.Context, lockKey string, lockValue string) error {
 	ok, err := m.store.RefreshLock(ctx, lockKey, lockValue, m.lockTTL)
 	if err != nil {
@@ -1405,7 +1413,7 @@ func (m *Manager) ensureRefreshLockOwned(ctx context.Context, lockKey string, lo
 	return nil
 }
 
-// releaseRefreshLock 停止锁续期并在后台安全释放当前实例持有的刷新锁。
+// releaseRefreshLock 用独立的 500ms 预算同步释放锁，失败交由租约过期且不覆盖刷新结果。
 func (m *Manager) releaseRefreshLock(ctx context.Context, lockKey string, lockValue string, stopRenew func()) {
 	stopRenew()
 	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 500*time.Millisecond)
@@ -1413,10 +1421,10 @@ func (m *Manager) releaseRefreshLock(ctx context.Context, lockKey string, lockVa
 	_, _ = m.store.ReleaseLock(releaseCtx, lockKey, lockValue)
 }
 
-// loadRefreshEntries 执行回源和本地校验；提交前不修改业务缓存。
+// loadRefreshEntries 返回校验后的条目及是否需要写空占位，此阶段不修改业务缓存。
 func (m *Manager) loadRefreshEntries(ctx context.Context, rebuildCtx context.Context, target Target, key string, fields []string, options refreshOptions) ([]Entry, bool, error) {
 	params := m.loadParams(target, key, fields)
-	wroteHiddenEmptyMarker := false
+	writeEmptyMarker := false
 	entries, err := m.loadEntries(rebuildCtx, target, params)
 	if err != nil {
 		if cause := context.Cause(rebuildCtx); cause != nil {
@@ -1429,23 +1437,25 @@ func (m *Manager) loadRefreshEntries(ctx context.Context, rebuildCtx context.Con
 		entries = nil
 	}
 	fullPrefix := strings.HasSuffix(target.Key, ":") && key == target.Key
+	// 空全量快照由前缀替换清理，不能给前缀根生成业务空值占位。
 	if len(entries) == 0 && target.AllowEmptyMarker && options.requested && !fullPrefix {
-		wroteHiddenEmptyMarker = true
+		writeEmptyMarker = true
 	}
 	entries, err = m.normalizeRefreshEntries(target, key, fields, entries)
 	if err != nil {
 		return nil, false, errors.Tag(err)
 	}
-	return entries, wroteHiddenEmptyMarker, nil
+	return entries, writeEmptyMarker, nil
 }
 
 // writeRefreshEntries 提交已完成本地校验的刷新结果。
-func (m *Manager) writeRefreshEntries(ctx context.Context, rebuildCtx context.Context, target Target, entries []Entry, fields []string, guards []LockGuard) error {
+func (m *Manager) writeRefreshEntries(ctx context.Context, rebuildCtx context.Context, target Target, entries []Entry, guards []LockGuard) error {
 	if len(entries) == 0 {
 		return nil
 	}
-	normalEntries := make([]Entry, 0, len(entries))          // normalEntries 表示需要真实写入业务 key 的缓存条目
-	emptyCollectionEntries := make([]Entry, 0, len(entries)) // emptyCollectionEntries 表示真实空集合条目，只写元信息避免 Redis 无法保存空集合
+	// Redis 不保存零成员集合，需用独立占位保留“命中空集合”语义。
+	normalEntries := make([]Entry, 0, len(entries))
+	emptyCollectionEntries := make([]Entry, 0, len(entries))
 	for _, entry := range entries {
 		if isEmptyCollectionEntry(entry) {
 			emptyCollectionEntries = append(emptyCollectionEntries, entry)
@@ -1458,17 +1468,16 @@ func (m *Manager) writeRefreshEntries(ctx context.Context, rebuildCtx context.Co
 			return errors.Tag(err)
 		}
 	}
-	cleanupKeys := make([]string, 0, len(normalEntries)*2) // cleanupKeys 表示普通写入前需要清理的旧空值元信息
+	// 同次变更先登记业务 key，再写值并清除旧占位；写入失败可以留下冗余登记，不能漏记。
+	cleanupKeys := make([]string, 0, len(normalEntries)*2)
+	addIndexKeys := make([]string, 0, len(normalEntries))
 	for _, entry := range normalEntries {
+		addIndexKeys = append(addIndexKeys, entry.Key)
 		cleanupKeys = append(cleanupKeys, m.emptyKey(entry.Key), m.emptyCollectionKey(entry.Key))
 		if target.Type == TypeHash {
 			// 任一正向 Hash 写回都撤销该 key 的全部字段负缓存，避免重叠字段组合继续误报空值。
 			cleanupKeys = append(cleanupKeys, m.fieldsEmptyKey(entry.Key))
 		}
-	}
-	addIndexKeys := make([]string, 0, len(normalEntries)) // addIndexKeys 表示普通写入成功后需要纳入前缀索引的 key
-	for _, entry := range normalEntries {
-		addIndexKeys = append(addIndexKeys, entry.Key)
 	}
 	if len(normalEntries) > 0 {
 		mutation := StoreMutation{
@@ -1487,10 +1496,11 @@ func (m *Manager) writeRefreshEntries(ctx context.Context, rebuildCtx context.Co
 	return nil
 }
 
-// finalizeRefreshState 处理空结果收尾、结果元信息写入和补充指标记录。
-func (m *Manager) finalizeRefreshState(ctx context.Context, rebuildCtx context.Context, target Target, key string, entries []Entry, wroteHiddenEmptyMarker bool, fields []string, resultKey string, lockValue string, guards []LockGuard) error {
+// finalizeRefreshState 在业务变更成功后发布本轮完成状态。
+func (m *Manager) finalizeRefreshState(ctx context.Context, rebuildCtx context.Context, target Target, key string, entries []Entry, writeEmptyMarker bool, fields []string, resultKey string, lockValue string, guards []LockGuard) error {
 	fullPrefix := strings.HasSuffix(target.Key, ":") && key == target.Key
-	if len(fields) == 0 && len(entries) == 0 && !wroteHiddenEmptyMarker && !fullPrefix {
+	// 整 key 空结果未写占位时仍须清除旧值，避免旧缓存继续命中。
+	if len(fields) == 0 && len(entries) == 0 && !writeEmptyMarker && !fullPrefix {
 		if err := m.deleteRefreshedKey(rebuildCtx, target, key, guards); err != nil {
 			return errors.Tag(err)
 		}
@@ -1507,14 +1517,35 @@ func (m *Manager) finalizeRefreshState(ctx context.Context, rebuildCtx context.C
 }
 
 // clearRefreshResult 清除本次语义范围内的旧完成标记，避免 waiter 接受上一轮 owner。
-func (m *Manager) clearRefreshResult(ctx context.Context, target Target, resultKey string, guards []LockGuard) error {
+func (m *Manager) clearRefreshResult(ctx context.Context, resultKey string, guards []LockGuard) error {
 	if resultKey == "" {
 		return nil
 	}
-	return m.deleteTargetKeys(ctx, target, guards, resultKey)
+	return m.deleteTargetKeys(ctx, guards, resultKey)
 }
 
-// markRefreshResult 封装一次短超时的重建结果元信息写入，并统一处理日志。
+// markReusedRefreshResult 防止删除前的复用依据被发布给删除后的 waiter。
+func (m *Manager) markReusedRefreshResult(ctx context.Context, target Target, key string, resultKey string, refreshGuard LockGuard, stillReusable func(context.Context) (bool, error)) {
+	// 已有结果不随调用方取消撤销，抢锁和发布共用 500ms 预算。
+	resultCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 500*time.Millisecond)
+	defer cancel()
+	err := m.withPrefixCommitLock(resultCtx, target, key != target.Key, func(commitCtx context.Context, commitGuard LockGuard) error {
+		// 固定 key 的刷新锁已排除并发删除；前缀删除只持提交锁，必须在取得该锁后重读证据。
+		if commitGuard.Key != "" {
+			reusable, err := stillReusable(commitCtx)
+			if err != nil || !reusable {
+				return err
+			}
+		}
+		return m.markRebuildResult(commitCtx, target, resultKey, refreshGuard.Owner, commitLockGuards(refreshGuard, commitGuard))
+	})
+	if err != nil {
+		// 附属标记失败不撤销可读结果，也不能绕过提交锁补写。
+		m.logWarnEvent("rebuild_result_write_failed", target.Index, resultKey, "err", err)
+	}
+}
+
+// markRefreshResult 用独立短预算发布完成 owner；调用方已持有所需提交锁，失败不撤销业务结果。
 func (m *Manager) markRefreshResult(ctx context.Context, target Target, resultKey string, lockValue string, guards []LockGuard) {
 	if resultKey == "" {
 		return
@@ -1526,38 +1557,30 @@ func (m *Manager) markRefreshResult(ctx context.Context, target Target, resultKe
 	}
 }
 
-// waitRebuilt 等待其它实例完成缓存重建。
+// waitRebuilt 仅接受观察到的锁 owner 的完成标记，不能用业务 key 存在与否判定空结果完成。
 func (m *Manager) waitRebuilt(ctx context.Context, target Target, key string, lockName string, resultKey string, observedOwner string) (waitRebuildOutcome, error) {
 	_, waitTimes := m.waitPolicy(target)
 	lockKey := m.lockKey(lockName)
 	lastOwner := observedOwner
-	for i := 0; i < waitTimes; i++ {
+	for i := range waitTimes {
 		lockValue, locked, err := m.readStringValue(ctx, lockKey)
 		if err != nil {
 			return 0, errors.Tag(err)
 		}
 		if locked {
 			lastOwner = lockValue
-			if resultKey != "" {
-				resultValue, resultReady, err := m.readStringValue(ctx, resultKey)
-				if err != nil {
-					return 0, errors.Tag(err)
-				}
-				// 锁仍存在时必须校验 result marker 来源于当前锁 owner，避免上一轮短 TTL marker 被误判成本轮完成。
-				if resultReady && resultValue == lockValue {
-					return waitRebuildReady, nil
-				}
+		}
+		// 先读锁再读完成标记：持锁时匹配当前 owner，释放后只接受最后观察到的非空 owner。
+		if resultKey != "" {
+			resultValue, resultReady, err := m.readStringValue(ctx, resultKey)
+			if err != nil {
+				return 0, errors.Tag(err)
 			}
-		} else {
-			if resultKey != "" {
-				resultValue, resultReady, err := m.readStringValue(ctx, resultKey)
-				if err != nil {
-					return 0, errors.Tag(err)
-				}
-				if lastOwner != "" && resultReady && resultValue == lastOwner {
-					return waitRebuildReady, nil
-				}
+			if resultReady && resultValue == lastOwner && (locked || lastOwner != "") {
+				return waitRebuildReady, nil
 			}
+		}
+		if !locked {
 			return waitRebuildRetry, nil
 		}
 		if i+1 >= waitTimes {
@@ -1587,15 +1610,13 @@ func (m *Manager) readStringValue(ctx context.Context, key string) (string, bool
 	return text, true, nil
 }
 
-// resolveForRead 根据 Redis key 找到对应缓存目标和加载参数。
-// 读取路径允许传逻辑 key；Manager 会映射到带前缀的实际 Redis key，只查询新命名空间数据。
+// resolveForRead 允许逻辑 key，只读取加上 Manager 前缀后的命名空间。
 func (m *Manager) resolveForRead(key string, fields []string) (Target, LoadParams, error) {
 	key = m.withKeyPrefix(key)
 	return m.resolvePhysical(key, fields)
 }
 
-// resolveForMutation 根据 Redis key 找到对应缓存目标和加载参数。
-// 刷新、删除和写回属于有副作用操作，必须由调用方显式传入已带指定前缀的实际 Redis key。
+// resolveForMutation 要求显式传入物理 key，避免逻辑 key 获得隐式写删权限。
 func (m *Manager) resolveForMutation(key string, fields []string) (Target, LoadParams, error) {
 	key = strings.TrimSpace(key)
 	if err := m.requireKeyPrefix(key); err != nil {
@@ -1604,7 +1625,7 @@ func (m *Manager) resolveForMutation(key string, fields []string) (Target, LoadP
 	return m.resolvePhysical(key, fields)
 }
 
-// resolvePhysical 根据实际 Redis key 找到对应缓存目标和加载参数。
+// resolvePhysical 匹配实际 Redis key 并归一化读取字段；初次读取不解析 KeyParts，刷新阶段按需构造。
 func (m *Manager) resolvePhysical(key string, fields []string) (Target, LoadParams, error) {
 	key = strings.TrimSpace(key)
 	if key == "" {
@@ -1614,19 +1635,19 @@ func (m *Manager) resolvePhysical(key string, fields []string) (Target, LoadPara
 		return Target{}, LoadParams{}, errors.Tag(err)
 	}
 	if target, ok := m.fixedKeys[key]; ok {
-		params := m.loadParams(target, key, fields)
+		params := LoadParams{Target: target, Index: target.Index, Key: key, Fields: normalizeFields(fields)}
 		return target, params, nil
 	}
 	for _, target := range m.prefixTargets {
 		if strings.HasPrefix(key, target.Key) {
-			params := m.loadParams(target, key, fields)
+			params := LoadParams{Target: target, Index: target.Index, Key: key, Fields: normalizeFields(fields)}
 			return target, params, nil
 		}
 	}
 	return Target{}, LoadParams{}, errors.Wrapf(ErrTargetNotFound, "缓存key[%s]未配置", key)
 }
 
-// loadParams 构建加载器参数。
+// loadParams 保留前缀后缀中的空段；固定 key 和全前缀刷新返回非 nil 的空 KeyParts。
 func (m *Manager) loadParams(target Target, key string, fields []string) LoadParams {
 	parts := make([]string, 0)
 	if strings.HasSuffix(target.Key, ":") && strings.HasPrefix(key, target.Key) {
@@ -1644,10 +1665,10 @@ func (m *Manager) loadParams(target Target, key string, fields []string) LoadPar
 	}
 }
 
-// withKeyPrefix 把读取路径传入的逻辑 key 转换成实际 Redis key。
-// Target 构造期已拒绝预拼项目前缀的逻辑 key，因此此前缀判断不会与已注册目标产生歧义。
+// withKeyPrefix 把读取路径的逻辑 key 转换成物理 key。
 func (m *Manager) withKeyPrefix(key string) string {
 	key = strings.TrimSpace(key)
+	// 注册时已拒绝预拼前缀的逻辑 key，此处可直接识别物理 key。
 	if key == "" || m.keyPrefix == "" || strings.HasPrefix(key, m.keyPrefix) {
 		return key
 	}
@@ -1666,8 +1687,7 @@ func (m *Manager) requireKeyPrefix(key string) error {
 	return errors.Wrapf(ErrKeyPrefixRequired, "缓存key[%s]缺少指定前缀[%s]", key, m.keyPrefix)
 }
 
-// withKeyPrefixTarget 把缓存目标声明转换成实际 Redis key 范围。
-// Target.Key 是后续匹配、删除和集群 hash tag 的数据来源，因此注册阶段统一加前缀，避免每条路径重复判断。
+// withKeyPrefixTarget 在注册时统一加前缀，供匹配、删除和同槽校验共用。
 func (m *Manager) withKeyPrefixTarget(target Target) Target {
 	target.Key = m.keyPrefix + strings.TrimSpace(target.Key)
 	if target.KeyTitle != "" {
@@ -1676,7 +1696,7 @@ func (m *Manager) withKeyPrefixTarget(target Target) Target {
 	return target
 }
 
-// decodeValue 把缓存原始值写入调用方传入的目标对象。
+// decodeValue 将缓存原始值写入调用方接收对象，nil 只查询状态。
 func (m *Manager) decodeValue(value any, dest any) error {
 	if dest == nil {
 		return nil
@@ -1686,6 +1706,7 @@ func (m *Manager) decodeValue(value any, dest any) error {
 		return errors.Errorf("缓存读取目标必须是非空指针")
 	}
 	if text, ok := value.(string); ok {
+		// 读取原始 String 不要求它是合法 JSON。
 		if destText, ok := dest.(*string); ok {
 			*destText = text
 			return nil
@@ -1740,60 +1761,64 @@ func (m *Manager) lookupWithMetrics(ctx context.Context, target Target, params L
 	return m.lookupReadResult(ctx, target, params, dest, recordMetrics, value, err)
 }
 
-// lookupReadResult 统一解释业务读取结果，并在 miss 时检查各类空值元信息。
+// lookupReadResult 区分业务命中、负缓存与真实 miss。
 func (m *Manager) lookupReadResult(ctx context.Context, target Target, params LoadParams, dest any, recordMetrics bool, value any, err error) (LookupResult, error) {
-	if err != nil {
-		if errors.Is(err, ErrCacheMiss) {
-			hidden, hiddenErr := m.hasHiddenEmptyMarker(ctx, target, params.Key)
-			if hiddenErr != nil {
-				return LookupResult{}, errors.Tag(hiddenErr)
-			}
-			if hidden {
-				if recordMetrics {
-					m.recordCacheMiss(ctx, target.Index)
-				}
-				return LookupResult{State: LookupStateEmpty}, nil
-			}
-			fieldsEmpty, fieldsEmptyErr := m.hasFieldsEmptyMarker(ctx, target, params.Key, params.Fields)
-			if fieldsEmptyErr != nil {
-				return LookupResult{}, errors.Tag(fieldsEmptyErr)
-			}
-			if fieldsEmpty {
-				if recordMetrics {
-					m.recordCacheMiss(ctx, target.Index)
-				}
-				return LookupResult{State: LookupStateEmpty}, nil
-			}
-			emptyCollection, emptyCollectionErr := m.hasEmptyCollectionMarker(ctx, target, params.Key)
-			if emptyCollectionErr != nil {
-				return LookupResult{}, errors.Tag(emptyCollectionErr)
-			}
-			if emptyCollection {
-				if err := m.decodeValue(emptyCollectionValue(target.Type), dest); err != nil {
-					return LookupResult{}, errors.Tag(err)
-				}
-				if recordMetrics {
-					m.recordCacheHit(ctx, target.Index)
-				}
-				return LookupResult{State: LookupStateHit}, nil
-			}
-			if recordMetrics {
-				m.recordCacheMiss(ctx, target.Index)
-			}
-			return LookupResult{State: LookupStateMiss}, nil
+	if err == nil {
+		if err := m.decodeValue(value, dest); err != nil {
+			return LookupResult{}, errors.Tag(err)
 		}
+		if recordMetrics {
+			m.recordCacheHit(ctx, target.Index)
+		}
+		return LookupResult{State: LookupStateHit}, nil
+	}
+	// Store 读取失败不能降为 miss，否则会在 Redis 故障时继续回源。
+	if !errors.Is(err, ErrCacheMiss) {
 		return LookupResult{}, errors.Tag(err)
 	}
-	if err := m.decodeValue(value, dest); err != nil {
+
+	// 先识别负缓存，避免将无源数据解释为真实空集合。
+	hidden, err := m.hasHiddenEmptyMarker(ctx, target, params.Key)
+	if err != nil {
 		return LookupResult{}, errors.Tag(err)
+	}
+	if hidden {
+		if recordMetrics {
+			m.recordCacheMiss(ctx, target.Index)
+		}
+		return LookupResult{State: LookupStateEmpty}, nil
+	}
+	fieldsEmpty, err := m.hasFieldsEmptyMarker(ctx, target, params.Key, params.Fields)
+	if err != nil {
+		return LookupResult{}, errors.Tag(err)
+	}
+	if fieldsEmpty {
+		if recordMetrics {
+			m.recordCacheMiss(ctx, target.Index)
+		}
+		return LookupResult{State: LookupStateEmpty}, nil
+	}
+	emptyCollection, err := m.hasEmptyCollectionMarker(ctx, target, params.Key)
+	if err != nil {
+		return LookupResult{}, errors.Tag(err)
+	}
+	if emptyCollection {
+		// 真实空集合仍是业务命中，须按集合原类型写入接收对象。
+		if err := m.decodeValue(emptyCollectionValue(target.Type), dest); err != nil {
+			return LookupResult{}, errors.Tag(err)
+		}
+		if recordMetrics {
+			m.recordCacheHit(ctx, target.Index)
+		}
+		return LookupResult{State: LookupStateHit}, nil
 	}
 	if recordMetrics {
-		m.recordCacheHit(ctx, target.Index)
+		m.recordCacheMiss(ctx, target.Index)
 	}
-	return LookupResult{State: LookupStateHit}, nil
+	return LookupResult{State: LookupStateMiss}, nil
 }
 
-// withTargetDefaults 为单条写入补齐目标默认值。
+// withTargetDefaults 将空 Type、零 TTL 和零 Jitter 解释为继承目标配置。
 func (m *Manager) withTargetDefaults(target Target, entry Entry) Entry {
 	if entry.Type == "" {
 		entry.Type = target.Type
@@ -1839,7 +1864,8 @@ func isEmptyCollectionEntry(entry Entry) bool {
 	value := reflect.ValueOf(entry.Value)
 	switch entry.Type {
 	case TypeHash:
-		return value.Kind() == reflect.Map && value.Len() == 0
+		// 非字符串 key 的空 map 仍交给 Store 报类型错误，不能转成占位并清掉旧 Hash。
+		return value.Kind() == reflect.Map && value.Type().Key().Kind() == reflect.String && value.Len() == 0
 	case TypeList, TypeSet:
 		return (value.Kind() == reflect.Slice || value.Kind() == reflect.Array) && value.Len() == 0
 	case TypeZSet:
@@ -1882,7 +1908,7 @@ func emptyCollectionValue(typ CacheType) any {
 
 // emptyCollectionMarkerEntries 构造真实空集合元信息写入项，避免空集合被误判为缓存 miss。
 func (m *Manager) emptyCollectionMarkerEntries(entries []Entry) []Entry {
-	markerEntries := make([]Entry, 0, len(entries)) // markerEntries 表示需要写入 Redis 的空集合占位元信息条目
+	markerEntries := make([]Entry, 0, len(entries))
 	for _, entry := range entries {
 		markerEntries = append(markerEntries, Entry{
 			Key:    m.emptyCollectionKey(entry.Key),
@@ -1895,7 +1921,7 @@ func (m *Manager) emptyCollectionMarkerEntries(entries []Entry) []Entry {
 	return markerEntries
 }
 
-// startLockRenew 在加载器运行期间定时续期当前实例持有的锁。
+// startLockRenew 在续期失败时取消刷新，返回的停止函数由持锁方恰好调用一次。
 func (m *Manager) startLockRenew(ctx context.Context, key string, value string, onLockLost context.CancelCauseFunc) func() {
 	if m.lockTTL <= 0 {
 		return func() {}
@@ -1921,7 +1947,7 @@ func (m *Manager) startLockRenew(ctx context.Context, key string, value string, 
 				ok, err := m.store.RefreshLock(ctx, key, value, m.lockTTL)
 				if err != nil {
 					m.logWarnEvent("lock_renew_failed", "", "", "lock_key", key, "err", err)
-					onLockLost(errors.Wrapf(ErrRefreshLockLost, "缓存锁[%s]续期失败: %v", key, err))
+					onLockLost(errors.Wrapf(errors.Join(ErrRefreshLockLost, err), "缓存锁[%s]续期失败", key))
 					return
 				}
 				if !ok {
@@ -1937,20 +1963,12 @@ func (m *Manager) startLockRenew(ctx context.Context, key string, value string, 
 	}
 }
 
-// refreshLockName 返回当前刷新请求的锁域名称；前缀全量刷新使用前缀锁，前缀内单 key 刷新使用独立 key 锁。
-func (m *Manager) refreshLockName(target Target, key string) string {
-	if strings.HasSuffix(target.Key, ":") && key == target.Key {
-		return target.Key
-	}
-	return key
-}
-
 // prefixCommitLockName 返回前缀变更的短提交锁域，Loader 不持有该锁。
 func (m *Manager) prefixCommitLockName(target Target) string {
 	return tablecacheMetaKey("rebuild:commit_scope", target.Key)
 }
 
-// prepareRefreshEpochs 为当前刷新记录启动时看到的代际快照。
+// prepareRefreshEpochs 在提交锁内记录回源前的代际，不支持跨 key 变更时返回空快照。
 func (m *Manager) prepareRefreshEpochs(ctx context.Context, target Target, key string, guards []LockGuard) (refreshEpochSnapshot, error) {
 	if !m.allowsPrefixMutation(target) {
 		return refreshEpochSnapshot{}, nil
@@ -1974,8 +1992,7 @@ func (m *Manager) prepareRefreshEpochs(ctx context.Context, target Target, key s
 	}, nil
 }
 
-// preparePrefixRefreshEpoch 为前缀目标准备当前刷新代际。
-// 前缀全量刷新会写入新的代际标记；单 key 刷新会确保代际非空，供后续写回前 fail-close 校验。
+// preparePrefixRefreshEpoch 在全量回源前推进代际使旧单 key 结果失效，单 key 回源仅确保代际存在。
 func (m *Manager) preparePrefixRefreshEpoch(ctx context.Context, target Target, key string, guards []LockGuard) (string, error) {
 	if !strings.HasSuffix(target.Key, ":") {
 		return "", nil
@@ -1998,7 +2015,7 @@ func (m *Manager) preparePrefixRefreshEpoch(ctx context.Context, target Target, 
 	return epoch, nil
 }
 
-// validateRefreshEpochs 校验删除和全量刷新代际；持有前缀提交锁时使用该方法避免把自己的锁误判为冲突。
+// validateRefreshEpochs 在提交锁内核对代际，阻止回源期间失效的快照写回。
 func (m *Manager) validateRefreshEpochs(ctx context.Context, target Target, key string, epochs refreshEpochSnapshot) error {
 	if err := context.Cause(ctx); err != nil {
 		return errors.Tag(err)
@@ -2013,6 +2030,7 @@ func (m *Manager) validateRefreshEpochs(ctx context.Context, target Target, key 
 	if err != nil {
 		return errors.Tag(err)
 	}
+	// 显式删除必须终止旧刷新，不能通过重试把已删数据重新写入。
 	if prefixDeleteEpoch != epochs.prefixDelete {
 		return errors.Wrapf(ErrRefreshInvalidated, "缓存前缀[%s]刷新期间发生显式删除", target.Key)
 	}
@@ -2027,6 +2045,7 @@ func (m *Manager) validateRefreshEpochs(ctx context.Context, target Target, key 
 	if err != nil {
 		return errors.Tag(err)
 	}
+	// 全量刷新改变或丢失代际时，单 key 须重新回源再提交。
 	if currentEpoch != epochs.prefixRefresh {
 		return errors.Tag(errPrefixRefreshBusy)
 	}
@@ -2035,10 +2054,6 @@ func (m *Manager) validateRefreshEpochs(ctx context.Context, target Target, key 
 
 // prefixEpochKey 返回前缀全量刷新代际元信息 key。
 func (m *Manager) prefixEpochKey(prefix string) string {
-	prefix = strings.TrimSpace(prefix)
-	if prefix == "" {
-		prefix = "unknown"
-	}
 	return tablecacheMetaKey("rebuild:epoch", prefix)
 }
 
@@ -2170,14 +2185,10 @@ func (m *Manager) readPrefixMemberDeleteEpoch(ctx context.Context, target Target
 
 // lockKey 返回缓存重建锁 Redis key。
 func (m *Manager) lockKey(key string) string {
-	key = strings.TrimSpace(key)
-	if key == "" {
-		key = "unknown"
-	}
 	return tablecacheMetaKey("rebuild:lock", key)
 }
 
-// refreshResultKey 按 requested/scheduled 与 fields 隔离跨实例完成标记；单次覆盖请求不共享结果。
+// refreshResultKey 按主动刷新、批量全量刷新、读穿和字段集合隔离完成标记，单次覆盖时返回空 key。
 func (m *Manager) refreshResultKey(key string, fields []string, options refreshOptions) string {
 	if options.flightToken != "" {
 		return ""
@@ -2196,42 +2207,25 @@ func (m *Manager) refreshResultKey(key string, fields []string, options refreshO
 
 // emptyKey 返回隐藏空值占位元信息 key。
 func (m *Manager) emptyKey(key string) string {
-	key = strings.TrimSpace(key)
-	if key == "" {
-		key = "unknown"
-	}
 	return tablecacheMetaKey("empty", key)
 }
 
 // emptyCollectionKey 返回真实空集合元信息 key。
 func (m *Manager) emptyCollectionKey(key string) string {
-	key = strings.TrimSpace(key)
-	if key == "" {
-		key = "unknown"
-	}
 	return tablecacheMetaKey("empty_collection", key)
 }
 
 // prefixDeleteEpochKey 返回前缀显式删除代际元信息 key。
 func (m *Manager) prefixDeleteEpochKey(prefix string) string {
-	prefix = strings.TrimSpace(prefix)
-	if prefix == "" {
-		prefix = "unknown"
-	}
 	return tablecacheMetaKey("delete:prefix_epoch", prefix)
 }
 
 // prefixMemberDeleteEpochKey 返回前缀成员删除代际元信息 key。
 func (m *Manager) prefixMemberDeleteEpochKey(prefix string) string {
-	prefix = strings.TrimSpace(prefix)
-	if prefix == "" {
-		prefix = "unknown"
-	}
 	return tablecacheMetaKey("delete:member_epoch", prefix)
 }
 
-// tablecacheMetaKey 生成内部元信息 key，并保持 Redis Cluster 同槽。
-// 业务 key 自带合法 {...} tag 时沿用该 tag；否则把完整业务 key 作为 hash tag，避免重复拼接导致 key 过长。
+// tablecacheMetaKey 生成与业务 key 同槽的内部元信息 key。
 func tablecacheMetaKey(kind string, key string) string {
 	kind = strings.TrimSpace(kind)
 	if kind == "" {
@@ -2241,13 +2235,15 @@ func tablecacheMetaKey(kind string, key string) string {
 	if key == "" {
 		key = "unknown"
 	}
+	// 已有 tag 必须沿用，否则与业务 key 落在不同槽。
 	if hasRedisClusterHashTag(key) {
 		return metaKeyRoot + ":" + kind + ":" + key
 	}
+	// 无显式 tag 时以完整业务 key 作为 tag，避免再拼一份 key。
 	return metaKeyRoot + ":" + kind + ":{" + key + "}"
 }
 
-// tablecacheMetaKeyPattern 返回前缀清理元信息时使用的 pattern。
+// tablecacheMetaKeyPattern 返回元信息前缀骨架，调用方必须转义字面量部分后再保留末尾通配符。
 func tablecacheMetaKeyPattern(kind string, prefix string) string {
 	kind = strings.TrimSpace(kind)
 	if kind == "" {
@@ -2260,7 +2256,7 @@ func tablecacheMetaKeyPattern(kind string, prefix string) string {
 	if hasRedisClusterHashTag(prefix) {
 		return metaKeyRoot + ":" + kind + ":" + prefix + "*"
 	}
-	// 普通 key 的元信息形如 tcm:{kind}:{prefix...}，pattern 保留左花括号即可匹配整段前缀。
+	// 无显式 hash tag 时元信息形如 tcm:kind:{prefix...}，无需匹配固定的右花括号位置。
 	return metaKeyRoot + ":" + kind + ":{" + prefix + "*"
 }
 
@@ -2309,49 +2305,40 @@ func validateRedisClusterHashTagKey(key string) error {
 // newLockValue 生成锁持有者标识，用于释放锁时确认只删除自己的锁。
 func newLockValue() string {
 	var buf [16]byte
-	if _, err := rand.Read(buf[:]); err == nil {
-		return hex.EncodeToString(buf[:])
-	}
-	return fmt.Sprintf("%s:%d:%d", lockValueFallbackSeed, time.Now().UnixNano(), lockValueFallbackSeq.Add(1))
+	// Go 1.24+ 保证填满缓冲区；弱随机降级会破坏跨进程 owner 唯一性。
+	rand.Read(buf[:])
+	return hex.EncodeToString(buf[:])
 }
 
-// fallbackLockValueSeed 生成不暴露主机信息的进程级 owner 隔离种子。
-func fallbackLockValueSeed() string {
-	hostname, _ := os.Hostname()
-	value := fmt.Sprintf("%s:%d:%d", hostname, os.Getpid(), time.Now().UnixNano())
-	sum := sha1.Sum([]byte(value))
-	return hex.EncodeToString(sum[:8])
-}
-
-// recordRefresh 记录刷新耗时和结果。
+// recordRefresh 每轮本地 flight 执行记录一次，耗时包含分布式锁等待和重试。
 func (m *Manager) recordRefresh(ctx context.Context, index string, result string, duration time.Duration) {
 	if m.metrics != nil {
 		m.metrics.RecordRefresh(ctx, index, result, duration)
 	}
 }
 
-// recordCacheHit 记录缓存命中。
+// recordCacheHit 仅在值解码成功后计数，真实空集合也属于命中。
 func (m *Manager) recordCacheHit(ctx context.Context, index string) {
 	if m.metrics != nil {
 		m.metrics.RecordCacheHit(ctx, index)
 	}
 }
 
-// recordCacheMiss 记录缓存未命中。
+// recordCacheMiss 包含负缓存命中，最终 empty 状态由 LookupMetrics 单独区分。
 func (m *Manager) recordCacheMiss(ctx context.Context, index string) {
 	if m.metrics != nil {
 		m.metrics.RecordCacheMiss(ctx, index)
 	}
 }
 
-// recordLockFailed 记录分布式锁竞争失败。
+// recordLockFailed 每次未获得刷新锁时计数，等待成功仍保留该竞争记录。
 func (m *Manager) recordLockFailed(ctx context.Context, index string) {
 	if m.metrics != nil {
 		m.metrics.RecordLockFailed(ctx, index)
 	}
 }
 
-// recordLoaderError 记录加载器回源失败。
+// recordLoaderError 只向可选扩展指标上报回源错误，ErrNotFound 和刷新取消由调用方排除。
 func (m *Manager) recordLoaderError(ctx context.Context, index string, err error) {
 	extended, ok := m.metrics.(ExtendedMetrics)
 	if ok {
@@ -2359,7 +2346,7 @@ func (m *Manager) recordLoaderError(ctx context.Context, index string, err error
 	}
 }
 
-// recordEmptyMarkerWrite 记录空值占位写入。
+// recordEmptyMarkerWrite 记录已成功提交的负缓存，整 key 和字段占位共用此计数。
 func (m *Manager) recordEmptyMarkerWrite(ctx context.Context, index string) {
 	extended, ok := m.metrics.(ExtendedMetrics)
 	if ok {
@@ -2367,7 +2354,7 @@ func (m *Manager) recordEmptyMarkerWrite(ctx context.Context, index string) {
 	}
 }
 
-// recordWaitTimeout 记录等待其它实例重建超时。
+// recordWaitTimeout 记录轮询次数耗尽，调用方上下文提前取消不计入此项。
 func (m *Manager) recordWaitTimeout(ctx context.Context, index string) {
 	extended, ok := m.metrics.(ExtendedMetrics)
 	if ok {
@@ -2375,7 +2362,7 @@ func (m *Manager) recordWaitTimeout(ctx context.Context, index string) {
 	}
 }
 
-// recordPrefixWait 记录单 key 刷新等待前缀短提交锁的次数。
+// recordPrefixWait 记录单 key 刷新等待提交锁，每次快照采样或提交至多记录一次。
 func (m *Manager) recordPrefixWait(ctx context.Context, index string) {
 	extended, ok := m.metrics.(ExtendedMetrics)
 	if ok {
@@ -2391,7 +2378,7 @@ func (m *Manager) recordPrefixRetry(ctx context.Context, index string) {
 	}
 }
 
-// recordPrefixDelete 记录前缀删除数量。
+// recordPrefixDelete 转交 Store 返回的删除计数，保留索引与扫描各自的计数口径。
 func (m *Manager) recordPrefixDelete(ctx context.Context, index string, prefix string, count int64) {
 	extended, ok := m.metrics.(ExtendedMetrics)
 	if ok {
@@ -2399,7 +2386,7 @@ func (m *Manager) recordPrefixDelete(ctx context.Context, index string, prefix s
 	}
 }
 
-// recordRefreshEntryCount 记录单次刷新写入条数。
+// recordRefreshEntryCount 按 Loader 条目数记录提交量，包含真实空集合且不计内部元信息。
 func (m *Manager) recordRefreshEntryCount(ctx context.Context, index string, count int) {
 	extended, ok := m.metrics.(ExtendedMetrics)
 	if ok {
@@ -2407,7 +2394,7 @@ func (m *Manager) recordRefreshEntryCount(ctx context.Context, index string, cou
 	}
 }
 
-// recordLookupState 记录缓存读取最终状态，便于区分命中、未命中与空值命中。
+// recordLookupState 记录公开读取成功返回的最终状态，内部二次检查不重复上报。
 func (m *Manager) recordLookupState(ctx context.Context, index string, state LookupState) {
 	lookupMetrics, ok := m.metrics.(LookupMetrics)
 	if ok {
@@ -2415,7 +2402,7 @@ func (m *Manager) recordLookupState(ctx context.Context, index string, state Loo
 	}
 }
 
-// recordLookupRefreshTriggered 记录 GetOrRefresh/LoadThrough 在 miss 后触发回源刷新的次数。
+// recordLookupRefreshTriggered 按触发读穿的调用计数，共用一个 flight 的 waiter 也各记一次。
 func (m *Manager) recordLookupRefreshTriggered(ctx context.Context, index string) {
 	lookupMetrics, ok := m.metrics.(LookupMetrics)
 	if ok {
@@ -2431,7 +2418,7 @@ func (m *Manager) recordRefreshBatch(ctx context.Context, mode string, summary R
 	}
 }
 
-// recordScanFallback 记录前缀删除降级 SCAN。
+// recordScanFallback 在已允许且即将执行 SCAN 时记录一次，不代表删除已经成功。
 func (m *Manager) recordScanFallback(ctx context.Context, index string, prefix string) {
 	scanFallbackMetrics, ok := m.metrics.(ScanFallbackMetrics)
 	if ok {
@@ -2439,17 +2426,17 @@ func (m *Manager) recordScanFallback(ctx context.Context, index string, prefix s
 	}
 }
 
-// logInfoEvent 输出 gozero-admin 风格的信息级事件日志。
+// logInfoEvent 以信息级别记录正常完成、等待和重试事件。
 func (m *Manager) logInfoEvent(event string, index string, key string, fields ...any) {
 	m.logEvent("info", event, index, key, fields...)
 }
 
-// logWarnEvent 输出 gozero-admin 风格的警告级事件日志。
+// logWarnEvent 以警告级别记录锁丢失、扫描降级或附属写入失败。
 func (m *Manager) logWarnEvent(event string, index string, key string, fields ...any) {
 	m.logEvent("warn", event, index, key, fields...)
 }
 
-// logEvent 统一输出 tablecache 事件日志，便于在 gozero-admin 中按字段检索。
+// logEvent 输出可检索的 key=value 字段，可能包含业务 key 的值按配置脱敏。
 func (m *Manager) logEvent(level string, event string, index string, key string, fields ...any) {
 	if m.logger == nil {
 		return
@@ -2538,7 +2525,7 @@ type utilsLoggerAdapter struct {
 	logger utils.Logger // logger 是 go-utils 日志实现
 }
 
-// Infof 输出信息级别日志。
+// Infof 将格式化日志转换为 go-utils 的文本消息，空适配器不输出。
 func (l *utilsLoggerAdapter) Infof(format string, args ...any) {
 	if l == nil || l.logger == nil {
 		return
@@ -2546,7 +2533,7 @@ func (l *utilsLoggerAdapter) Infof(format string, args ...any) {
 	l.logger.Info(fmt.Sprintf(format, args...))
 }
 
-// Warnf 输出警告级别日志。
+// Warnf 将格式化警告转换为 go-utils 的文本消息，空适配器不输出。
 func (l *utilsLoggerAdapter) Warnf(format string, args ...any) {
 	if l == nil || l.logger == nil {
 		return
@@ -2610,8 +2597,7 @@ func (m *Manager) resolvePrefixTarget(prefix string) (Target, error) {
 	return Target{}, errors.Wrapf(ErrTargetNotFound, "缓存前缀[%s]未注册", prefix)
 }
 
-// targetKeysOverlap 判断两个目标的实际 Redis key 范围是否重叠。
-// 前缀目标会执行批量删除和全量重建，若固定 key 落在该前缀内，必须在启动期拒绝以避免误删其它目标。
+// targetKeysOverlap 在注册时排除范围重叠，避免前缀写删影响其它目标。
 func targetKeysOverlap(left string, right string) bool {
 	leftPrefix := strings.HasSuffix(left, ":")
 	rightPrefix := strings.HasSuffix(right, ":")
@@ -2620,10 +2606,8 @@ func targetKeysOverlap(left string, right string) bool {
 		// 两个前缀互相包含时会产生匹配歧义，例如 user: 与 user:profile:。
 		return strings.HasPrefix(left, right) || strings.HasPrefix(right, left)
 	case leftPrefix:
-		// 左侧是前缀、右侧是固定 key 时，只要固定 key 落入前缀范围就存在批量删除风险。
 		return strings.HasPrefix(right, left)
 	case rightPrefix:
-		// 右侧是前缀、左侧是固定 key 时，同样需要阻断固定 key 被前缀目标覆盖。
 		return strings.HasPrefix(left, right)
 	default:
 		// 两个固定 key 不相等时互不重叠；相等场景已由重复 key 校验提前处理。
@@ -2631,7 +2615,7 @@ func targetKeysOverlap(left string, right string) bool {
 	}
 }
 
-// refreshConcurrency 返回安全的批量刷新并发度。
+// refreshConcurrency 将默认批量并发限制在 Loader 并发与 worker 硬上限内。
 func (m *Manager) refreshConcurrency() int {
 	concurrency := m.concurrency
 	if concurrency <= 0 {
@@ -2643,7 +2627,7 @@ func (m *Manager) refreshConcurrency() int {
 	return min(concurrency, maxWorkerConcurrency)
 }
 
-// resolveBatchConcurrency 返回当前批量读穿安全的并发度。
+// resolveBatchConcurrency 允许批次单独提高读取并发，实际回源仍受 Manager 的并发槽限制。
 func (m *Manager) resolveBatchConcurrency(concurrency int) int {
 	if concurrency > 0 {
 		return min(concurrency, maxWorkerConcurrency)
@@ -2651,7 +2635,7 @@ func (m *Manager) resolveBatchConcurrency(concurrency int) int {
 	return m.refreshConcurrency()
 }
 
-// waitPolicy 返回当前等待其它实例完成刷新的轮询策略。
+// waitPolicy 返回初始间隔和检查次数，次数包含首次立即检查及最后一次不休眠的检查。
 func (m *Manager) waitPolicy(target Target) (time.Duration, int) {
 	if m.waitConfigured && m.waitStep > 0 && m.waitTimes > 0 {
 		return m.waitStep, m.waitTimes
@@ -2688,13 +2672,13 @@ func (m *Manager) waitPolicy(target Target) (time.Duration, int) {
 	return step, times + 1
 }
 
-// waitDelay 返回第 N 次等待的实际休眠时长。
-// 显式配置 WithWait 时保持固定步长；默认策略则使用逐步退避，降低热点场景下对 Redis 的轮询压力。
+// waitDelay 默认逐步退避，降低热点 key 的轮询压力。
 func (m *Manager) waitDelay(target Target, attempt int) time.Duration {
 	step, _ := m.waitPolicy(target)
 	if step <= 0 {
 		step = defaultWaitStepMin
 	}
+	// 显式 WithWait 保留调用方约定的固定步长。
 	if m.waitConfigured {
 		return step
 	}
@@ -2727,7 +2711,7 @@ func (m *Manager) defaultWaitTimeout(target Target) time.Duration {
 	return total
 }
 
-// refreshOperationTimeout 返回一次完整刷新允许的总预算，阻断 owner 轮换或前缀代际持续变化造成的无限重试。
+// refreshOperationTimeout 限制一轮 flight 内的 owner 轮换和前缀代际重试；存活 waiter 重开 flight 时重新计时。
 func (m *Manager) refreshOperationTimeout(target Target) time.Duration {
 	base := m.defaultWaitTimeout(target)
 	if m.waitConfigured && m.waitStep > 0 && m.waitTimes > 0 {
@@ -2743,7 +2727,7 @@ func (m *Manager) refreshOperationTimeout(target Target) time.Duration {
 	return base * refreshOperationBudgetMultiplier
 }
 
-// waitWithContext 在支持取消的前提下等待指定时长，避免在多处重复编写 Timer 模板代码。
+// waitWithContext 用可取消定时器等待退避间隔，零或负间隔仍检查已经发生的取消。
 func waitWithContext(ctx context.Context, delay time.Duration) error {
 	if delay <= 0 {
 		select {
@@ -2763,7 +2747,7 @@ func waitWithContext(ctx context.Context, delay time.Duration) error {
 	}
 }
 
-// effectiveRebuildContextPolicy 返回本次执行实际生效的上下文取消策略。
+// effectiveRebuildContextPolicy 在单次覆盖为 nil 时沿用 Manager 策略。
 func (m *Manager) effectiveRebuildContextPolicy(override *RebuildContextPolicy) RebuildContextPolicy {
 	if override != nil {
 		return *override
@@ -2771,7 +2755,7 @@ func (m *Manager) effectiveRebuildContextPolicy(override *RebuildContextPolicy) 
 	return m.ctxPolicy
 }
 
-// buildReadbackContext 构建带内部截止时间的回读上下文，IgnoreCancel 不会形成永久挂起。
+// buildReadbackContext 为刷新后的回读设置 30s 预算，IgnoreCancel 移除调用方取消和期限，保留上下文值。
 func (m *Manager) buildReadbackContext(ctx context.Context, override *RebuildContextPolicy) (context.Context, context.CancelFunc) {
 	baseCtx := ctx
 	if m.effectiveRebuildContextPolicy(override) == RebuildContextIgnoreCancel {
@@ -2780,7 +2764,7 @@ func (m *Manager) buildReadbackContext(ctx context.Context, override *RebuildCon
 	return context.WithTimeout(baseCtx, maxReadbackTimeout)
 }
 
-// hasHiddenEmptyMarker 判断当前 key 是否存在隐藏空值占位。
+// hasHiddenEmptyMarker 仅在读取配置允许负缓存时查询占位，关闭时返回 false。
 func (m *Manager) hasHiddenEmptyMarker(ctx context.Context, target Target, key string) (bool, error) {
 	if !target.AllowEmptyMarker {
 		return false, nil
@@ -2788,7 +2772,7 @@ func (m *Manager) hasHiddenEmptyMarker(ctx context.Context, target Target, key s
 	return m.store.Exists(ctx, m.emptyKey(key))
 }
 
-// hasEmptyCollectionMarker 判断当前 key 是否存在真实空集合元信息。
+// hasEmptyCollectionMarker 只为集合类型查询真实空集合占位，不受负缓存开关影响。
 func (m *Manager) hasEmptyCollectionMarker(ctx context.Context, target Target, key string) (bool, error) {
 	if !isCollectionType(target.Type) {
 		return false, nil
@@ -2802,7 +2786,7 @@ func (m *Manager) writeHiddenEmptyMarker(ctx context.Context, target Target, key
 	if ttl <= 0 {
 		ttl = m.emptyTTL
 	}
-	markerKey := m.emptyKey(key) // markerKey 表示隐藏空值占位元信息 key，需要纳入前缀索引以支持快速删除
+	markerKey := m.emptyKey(key)
 	deleteKeys := []string{key, m.emptyCollectionKey(key), m.fieldsEmptyKey(key)}
 	marker := Entry{
 		Key:   markerKey,
@@ -2816,9 +2800,6 @@ func (m *Manager) writeHiddenEmptyMarker(ctx context.Context, target Target, key
 // writeEmptyCollectionMarker 写入真实空集合元信息，并原子删除同槽旧业务值。
 func (m *Manager) writeEmptyCollectionMarker(ctx context.Context, target Target, entry Entry, guards []LockGuard) error {
 	markers := m.emptyCollectionMarkerEntries([]Entry{entry})
-	if len(markers) != 1 {
-		return errors.Errorf("空集合marker构造失败")
-	}
 	deleteKeys := []string{entry.Key, m.emptyKey(entry.Key), m.fieldsEmptyKey(entry.Key)}
 	return m.replaceWithMarker(ctx, target, markers[0], deleteKeys, guards)
 }
@@ -2843,22 +2824,17 @@ func (m *Manager) replaceWithMarker(ctx context.Context, target Target, marker E
 
 // deleteRefreshedKey 删除当前刷新目标的业务 key 和隐藏空值元信息，避免空结果保留历史脏数据。
 func (m *Manager) deleteRefreshedKey(ctx context.Context, target Target, key string, guards []LockGuard) error {
-	keys := []string{m.emptyKey(key), m.emptyCollectionKey(key), m.fieldsEmptyKey(key)} // keys 表示当前刷新 key 关联的全部空值元信息
+	keys := []string{m.emptyKey(key), m.emptyCollectionKey(key), m.fieldsEmptyKey(key)}
 	if !(strings.HasSuffix(target.Key, ":") && key == target.Key) {
 		keys = append(keys, key)
 	}
-	return m.deleteTargetKeys(ctx, target, guards, keys...)
+	return m.deleteTargetKeys(ctx, guards, keys...)
 }
 
-// markRebuildResult 写入重建完成元信息，供等待其它实例回填时快速判断刷新已完成。
+// markRebuildResult 原样保存当前刷新 owner，等待方据此识别同一轮完成结果。
 func (m *Manager) markRebuildResult(ctx context.Context, target Target, resultKey string, lockValue string, guards []LockGuard) error {
 	if m.resultTTL <= 0 {
 		return nil
-	}
-	lockValue = strings.TrimSpace(lockValue)
-	if lockValue == "" {
-		// lockValue 来自当前刷新持有的锁 owner；为空时降级为时间戳，避免写入空 marker 干扰等待方判断。
-		lockValue = time.Now().Format(time.RFC3339Nano)
 	}
 	mutation := StoreMutation{
 		Guards: guards,

@@ -10,7 +10,7 @@ import (
 	"math"
 	randv2 "math/rand/v2"
 	"reflect"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -20,80 +20,82 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
+// Lua 为构建期固定资产；执行前只去掉文件头注释，避免文件头说明改变脚本 SHA。
+//
 //go:embed redis_scripts/release_lock.lua
-var releaseLockLuaAsset string // releaseLockLuaAsset 是释放锁脚本资产
+var releaseLockLuaAsset string
 
-var releaseLockLua = stripLeadingLuaComments(releaseLockLuaAsset) // releaseLockLua 是剥离文件头后的可执行脚本
+var releaseLockLua = stripLeadingLuaComments(releaseLockLuaAsset)
 
 //go:embed redis_scripts/refresh_lock.lua
-var refreshLockLuaAsset string // refreshLockLuaAsset 是续期锁脚本资产
+var refreshLockLuaAsset string
 
-var refreshLockLua = stripLeadingLuaComments(refreshLockLuaAsset) // refreshLockLua 是剥离文件头后的可执行脚本
+var refreshLockLua = stripLeadingLuaComments(refreshLockLuaAsset)
 
 //go:embed redis_scripts/replace_collection.lua
-var replaceCollectionAsset string // replaceCollectionAsset 是覆盖集合脚本资产
+var replaceCollectionAsset string
 
-var replaceCollectionScript = stripLeadingLuaComments(replaceCollectionAsset) // replaceCollectionScript 是剥离文件头后的可执行脚本
+var replaceCollectionScript = stripLeadingLuaComments(replaceCollectionAsset)
 
 //go:embed redis_scripts/mutate_collection.lua
-var mutateCollectionAsset string // mutateCollectionAsset 是增量集合写入与TTL脚本资产
+var mutateCollectionAsset string
 
-var mutateCollectionScript = stripLeadingLuaComments(mutateCollectionAsset) // mutateCollectionScript 是剥离文件头后的可执行脚本
+var mutateCollectionScript = stripLeadingLuaComments(mutateCollectionAsset)
 
 //go:embed redis_scripts/prefix_index_add.lua
-var prefixIndexAddAsset string // prefixIndexAddAsset 是前缀索引分片登记与过期剪枝脚本资产
+var prefixIndexAddAsset string
 
-var prefixIndexAddScript = stripLeadingLuaComments(prefixIndexAddAsset) // prefixIndexAddScript 是剥离文件头后的可执行脚本
+var prefixIndexAddScript = stripLeadingLuaComments(prefixIndexAddAsset)
 
 //go:embed redis_scripts/prefix_index_activate.lua
-var prefixIndexActivateAsset string // prefixIndexActivateAsset 是前缀索引活跃分片登记脚本资产
+var prefixIndexActivateAsset string
 
-var prefixIndexActivateLua = stripLeadingLuaComments(prefixIndexActivateAsset) // prefixIndexActivateLua 是剥离文件头后的可执行脚本
+var prefixIndexActivateLua = stripLeadingLuaComments(prefixIndexActivateAsset)
 
 //go:embed redis_scripts/prefix_index_commit.lua
-var prefixIndexCommitAsset string // prefixIndexCommitAsset 是前缀索引manifest原子提交脚本资产
+var prefixIndexCommitAsset string
 
-var prefixIndexCommitLua = stripLeadingLuaComments(prefixIndexCommitAsset) // prefixIndexCommitLua 是剥离文件头后的可执行脚本
+var prefixIndexCommitLua = stripLeadingLuaComments(prefixIndexCommitAsset)
 
 //go:embed redis_scripts/prefix_index_prepare.lua
-var prefixIndexPrepareAsset string // prefixIndexPrepareAsset 是前缀索引重建准备脚本资产
+var prefixIndexPrepareAsset string
 
-var prefixIndexPrepareLua = stripLeadingLuaComments(prefixIndexPrepareAsset) // prefixIndexPrepareLua 是剥离文件头后的可执行脚本
+var prefixIndexPrepareLua = stripLeadingLuaComments(prefixIndexPrepareAsset)
 
 //go:embed redis_scripts/fields_empty_registry.lua
-var fieldsEmptyRegistryAsset string // fieldsEmptyRegistryAsset 是字段组合空值registry脚本资产
+var fieldsEmptyRegistryAsset string
 
-var fieldsEmptyRegistryLua = stripLeadingLuaComments(fieldsEmptyRegistryAsset) // fieldsEmptyRegistryLua 是剥离文件头后的可执行脚本
+var fieldsEmptyRegistryLua = stripLeadingLuaComments(fieldsEmptyRegistryAsset)
 
 //go:embed redis_scripts/replace_fields_with_empty.lua
-var replaceFieldsWithEmptyAsset string // replaceFieldsWithEmptyAsset 是字段空值与旧Hash字段一致切换脚本资产
+var replaceFieldsWithEmptyAsset string
 
-var replaceFieldsWithEmptyLua = stripLeadingLuaComments(replaceFieldsWithEmptyAsset) // replaceFieldsWithEmptyLua 是剥离文件头后的可执行脚本
+var replaceFieldsWithEmptyLua = stripLeadingLuaComments(replaceFieldsWithEmptyAsset)
 
 //go:embed redis_scripts/delete_hash_fields.lua
-var deleteHashFieldsAsset string // deleteHashFieldsAsset 是带锁删除Hash字段脚本资产
+var deleteHashFieldsAsset string
 
-var deleteHashFieldsLua = stripLeadingLuaComments(deleteHashFieldsAsset) // deleteHashFieldsLua 是剥离文件头后的可执行脚本
+var deleteHashFieldsLua = stripLeadingLuaComments(deleteHashFieldsAsset)
 
 //go:embed redis_scripts/acquire_refresh_lock.lua
-var acquireRefreshLockAsset string // acquireRefreshLockAsset 是刷新锁获取与owner读取脚本资产
+var acquireRefreshLockAsset string
 
-var acquireRefreshLockLua = stripLeadingLuaComments(acquireRefreshLockAsset) // acquireRefreshLockLua 是剥离文件头后的可执行脚本
+var acquireRefreshLockLua = stripLeadingLuaComments(acquireRefreshLockAsset)
 
 //go:embed redis_scripts/replace_with_marker.lua
-var replaceWithMarkerAsset string // replaceWithMarkerAsset 是元信息marker与旧缓存一致切换脚本资产
+var replaceWithMarkerAsset string
 
-var replaceWithMarkerLua = stripLeadingLuaComments(replaceWithMarkerAsset) // replaceWithMarkerLua 是剥离文件头后的可执行脚本
+var replaceWithMarkerLua = stripLeadingLuaComments(replaceWithMarkerAsset)
 
 //go:embed redis_scripts/guarded_mutation.lua
-var guardedMutationAsset string // guardedMutationAsset 是锁owner校验与业务写删原子提交脚本资产
+var guardedMutationAsset string
 
-var guardedMutationLua = stripLeadingLuaComments(guardedMutationAsset) // guardedMutationLua 是剥离文件头后的可执行脚本
+var guardedMutationLua = stripLeadingLuaComments(guardedMutationAsset)
 
 //go:embed redis_scripts/read_collection_limited.lua
-var readCollectionLimitedAsset string // readCollectionLimitedAsset 是集合规模检查与全量读取原子脚本资产
+var readCollectionLimitedAsset string
 
-var readCollectionLimitedLua = stripLeadingLuaComments(readCollectionLimitedAsset) // readCollectionLimitedLua 是剥离文件头后的可执行脚本
+var readCollectionLimitedLua = stripLeadingLuaComments(readCollectionLimitedAsset)
 
 // releaseLockScript 仅在锁 owner 一致时释放重建锁。
 var releaseLockScript = redis.NewScript(releaseLockLua)
@@ -118,13 +120,13 @@ const (
 	defaultUnlinkChunkSize = 512
 	// defaultWriteBatchChunkSize 表示一次写入 Pipeline 中最多聚合的 Entry 数量，避免全量刷新生成超大请求。
 	defaultWriteBatchChunkSize = 256
-	// defaultCollectionPageCount 表示分页读取默认及无配置时的单页硬上限。
+	// defaultCollectionPageCount 在关闭全量读取限制时，仍约束分页及固定字段读取的规模。
 	defaultCollectionPageCount = int64(1000)
 	// defaultMaxCollectionCount 表示集合全量读写默认成员上限，0 仍可由调用方显式关闭。
 	defaultMaxCollectionCount = 5000
 	// maxUnlinkChunkSize 表示单个 UNLINK Pipeline 允许的命令数硬上限。
 	maxUnlinkChunkSize = 10_000
-	// maxPipelineRetries 表示幂等 Pipeline 允许的瞬时失败重试硬上限。
+	// maxPipelineRetries 限制首次执行之外的重试次数。
 	maxPipelineRetries = 10
 	// maxDefaultJitterRatio 表示默认 TTL 抖动最多等于基础 TTL。
 	maxDefaultJitterRatio = 1.0
@@ -139,28 +141,27 @@ const (
 	collectionReadStateTooLarge = "tablecache_collection_too_large"
 )
 
-// RedisStoreOption 表示 RedisStore 可选配置。
+// RedisStoreOption 在构造期设置配置；配置错误由 Store 校验返回。
 type RedisStoreOption func(*RedisStore)
 
-// RedisStore 是基于 go-redis 的 Store 适配器，可直接服务 go-zero、Gin、Kratos 等 Go 框架。
+// RedisStore 复用调用方的 Redis 客户端；客户端和自定义编码器须支持并发调用。
 type RedisStore struct {
-	client                  redis.UniversalClient // client 是 Redis 通用客户端，支持单机、哨兵主节点和Cluster master；Ring会在校验期拒绝
-	encoder                 Encoder               // encoder 是复杂值序列化函数
-	pipelineRetries         int                   // pipelineRetries 表示批量 UNLINK/覆盖写在瞬时失败时的最大重试次数
-	unlinkChunkSize         int                   // unlinkChunkSize 表示每个 Pipeline 批次最多聚合的 UNLINK 命令数，用于控制网络往返与内存占用平衡
-	maxCollectionReadCount  int64                 // maxCollectionReadCount 表示全量集合读取前允许的最大成员数，0 表示不限制
-	maxCollectionWriteCount int                   // maxCollectionWriteCount 表示单 Entry 集合写入允许的最大成员数，0 表示不限制
-	defaultJitterRatio      float64               // defaultJitterRatio 表示未显式配置 Jitter 时按 TTL 比例增加默认抖动
-	topologyState           atomic.Int32          // topologyState 缓存已确认的单节点或Cluster状态，避免前缀热路径重复探测
-	configErr               error                 // configErr 保存 option 构造期错误，由 Validate 在启动期统一返回
+	client                  redis.UniversalClient // 由调用方关闭；支持单节点、哨兵主节点和 Cluster master，拒绝 Ring
+	encoder                 Encoder               // 默认 JSON 编码；成员中的原生标量直接交给 go-redis
+	pipelineRetries         int                   // UNLINK 和全覆盖批次的额外重试次数，不区分错误类型
+	unlinkChunkSize         int                   // 单次无锁删除的命令上限，也是带锁删除的 key 批次上限
+	maxCollectionReadCount  int64                 // 全量读取成员上限；0 关闭全量限制，分页仍受限
+	maxCollectionWriteCount int                   // 单 Entry 输入成员上限，按去重前数量计数；0 关闭限制
+	defaultJitterRatio      float64               // 未指定 Jitter 时按 TTL 增加的随机比例；不缩短有效期
+	topologyState           atomic.Int32          // 仅缓存已确认的拓扑；连接或鉴权失败不写入缓存
+	configErr               error                 // 保留首个 Option 错误，构造后校验和运行入口均会返回
 }
 
-// PipelineExecError 表示 Pipeline 执行失败的增强错误信息。
-// 在部分命令失败（例如 cluster 路由抖动、网络短暂错误）时可携带失败 key 列表，便于线上快速定位与重试。
+// PipelineExecError 保留 Pipeline 失败原因及已知失败 key；其它命令可能已经生效。
 type PipelineExecError struct {
-	Operation  string   // Operation 表示本次 Pipeline 执行的操作名称（用于日志与排障归类）
-	FailedKeys []string // FailedKeys 表示本次 Pipeline 中检测到失败的 key 列表（已排序去重）
-	Cause      error    // Cause 是底层错误原因
+	Operation  string   // 操作名称，用于区分写入、索引登记和删除失败
+	FailedKeys []string // 已排序去重的失败 key；UNLINK 还包含 Exec 失败后状态未知的项，列表可能为空
+	Cause      error    // 保留错误链，支持 errors.Is 和 errors.As
 }
 
 // Error 返回稳定的 Pipeline 失败摘要，避免日志输出过长 key 列表。
@@ -186,43 +187,47 @@ func (e *PipelineExecError) Unwrap() error {
 	return e.Cause
 }
 
-// pipelineCmd 记录 Pipeline 命令与业务 key 的对应关系，便于失败时聚合 key。
+// pipelineCmd 记录 Pipeline 命令及其失败时上报的 key。
 type pipelineCmd struct {
-	key string      // key 表示当前命令关联的业务 key，用于错误聚合时定位失败项
-	cmd redis.Cmder // cmd 表示当前 pipeline 中的具体命令实例
+	key string      // 该命令归属的 key，集合脚本使用目标 key 而非临时 key
+	cmd redis.Cmder // Exec 后读取单命令错误，防止遗漏部分失败
 }
 
-// preparedEntry 保存一次完成编码、边界校验和 TTL 计算后的写入计划，分批提交时不再重复处理业务值。
+// preparedEntry 保存预检后的编码值和一次采样的 TTL，分批及重试时复用。
+// 容器由 Store 复制；原生 []byte 成员仍引用调用方缓冲区，提交完成前不能修改。
 type preparedEntry struct {
-	key         string         // key 是目标 Redis key
-	typ         CacheType      // typ 是缓存数据类型
-	ttl         time.Duration  // ttl 是本次计算后的实际 TTL
-	overwrite   bool           // overwrite 表示是否覆盖整个 key
-	stringValue string         // stringValue 是已编码的 String 值
-	mapValues   map[string]any // mapValues 是已编码的 Hash 字段
-	values      []any          // values 是已编码的 List 或 Set 成员
-	zValues     []redis.Z      // zValues 是已编码的 ZSet 成员
+	key         string         // 已去除两端空白并完成 hash tag 校验
+	typ         CacheType      // 决定编码形状和集合 Lua 分支
+	ttl         time.Duration  // 已含抖动；0 表示持久化，重试仍使用此时长
+	overwrite   bool           // false 仅支持 Hash、Set、ZSet 增量写入
+	stringValue string         // String 使用；nil 输入编码为空字符串
+	mapValues   map[string]any // Hash 使用；不修改调用方 map
+	values      []any          // 保留 List 顺序及输入重复项，Set 去重交给 Redis
+	zValues     []redis.Z      // 已检查有限分数；重复成员交给 Redis 覆盖
 }
 
-// uniqueSortedKeys 对失败 key 做排序去重，便于日志与监控稳定展示。
+// redisClusterOptionsProvider 让 Cluster 装饰器暴露底层路由配置，构造校验据此拒绝副本读。
+type redisClusterOptionsProvider interface {
+	Options() *redis.ClusterOptions
+}
+
+// redisClientOptionsProvider 让单节点和哨兵装饰器暴露可审计的底层配置。
+type redisClientOptionsProvider interface {
+	Options() *redis.Options
+}
+
+// uniqueSortedKeys 原地排序去重；调用方须拥有切片，返回值复用其底层数组。
 func uniqueSortedKeys(keys []string) []string {
 	if len(keys) == 0 {
 		return nil
 	}
-	sort.Strings(keys)
-	write := 0
-	for read := 0; read < len(keys); read++ {
-		if read == 0 || keys[read] != keys[read-1] {
-			keys[write] = keys[read]
-			write++
-		}
-	}
-	return keys[:write]
+	slices.Sort(keys)
+	return slices.Compact(keys)
 }
 
-// cleanRedisKeys 清洗调用方传入的 Redis key 列表，去掉空白 key 以避免无效命令进入 Pipeline。
+// cleanRedisKeys 复制并裁剪 key 两端空白，忽略空项；不去重、不修改输入切片。
 func cleanRedisKeys(keys []string) []string {
-	cleanKeys := make([]string, 0, len(keys)) // cleanKeys 表示去空白后的有效 Redis key 列表
+	cleanKeys := make([]string, 0, len(keys))
 	for _, key := range keys {
 		key = strings.TrimSpace(key)
 		if key != "" {
@@ -232,7 +237,7 @@ func cleanRedisKeys(keys []string) []string {
 	return cleanKeys
 }
 
-// NewRedisStore 创建 go-redis 存储适配器。
+// NewRedisStore 仅保存客户端和配置，不连接 Redis；客户端生命周期由调用方管理。
 func NewRedisStore(client redis.UniversalClient, opts ...RedisStoreOption) *RedisStore {
 	store := &RedisStore{
 		client:                  client,
@@ -253,7 +258,7 @@ func NewRedisStore(client redis.UniversalClient, opts ...RedisStoreOption) *Redi
 	return store
 }
 
-// validate 校验 RedisStore 是否具备可用客户端和合法配置。
+// validate 拒绝无法审计的客户端配置，不探测连接；Cluster 禁止副本读以免读到旧锁和旧值。
 func (s *RedisStore) validate() error {
 	if s == nil || isNilInterface(s.client) {
 		return errors.Errorf("Redis客户端未初始化")
@@ -261,10 +266,25 @@ func (s *RedisStore) validate() error {
 	if s.isRingTopology() {
 		return errors.Wrapf(ErrRedisTopologyUnsupported, "Redis Ring故障重映射可能复活旧值，table-cache拒绝使用")
 	}
-	if cluster, ok := s.client.(*redis.ClusterClient); ok {
-		options := cluster.Options()
-		if options != nil && (options.ReadOnly || options.RouteByLatency || options.RouteRandomly) {
+	if s.knownDistributedClient() {
+		provider, ok := s.client.(redisClusterOptionsProvider)
+		if !ok {
+			return errors.Wrapf(ErrRedisTopologyUnsupported, "Redis Cluster装饰器必须暴露Options路由配置")
+		}
+		options := provider.Options()
+		if options == nil {
+			return errors.Wrapf(ErrRedisTopologyUnsupported, "Redis Cluster路由配置不能为空")
+		}
+		if options.ReadOnly || options.RouteByLatency || options.RouteRandomly {
 			return errors.Errorf("Redis Cluster必须关闭副本读路由，确保锁、marker与业务值读取主节点")
+		}
+	} else {
+		provider, ok := s.client.(redisClientOptionsProvider)
+		if !ok {
+			return errors.Wrapf(ErrRedisTopologyUnsupported, "Redis客户端装饰器必须暴露可识别的Options拓扑配置")
+		}
+		if provider.Options() == nil {
+			return errors.Wrapf(ErrRedisTopologyUnsupported, "Redis单节点路由配置不能为空")
 		}
 	}
 	if s.configErr != nil {
@@ -273,7 +293,7 @@ func (s *RedisStore) validate() error {
 	return nil
 }
 
-// ValidateTablecacheStore 执行 Manager 构造期专用的 RedisStore 校验。
+// ValidateTablecacheStore 供 Manager 构造期校验配置，不执行 Redis I/O。
 func (s *RedisStore) ValidateTablecacheStore() error {
 	return s.validate()
 }
@@ -285,8 +305,7 @@ func (s *RedisStore) setConfigError(err error) {
 	}
 }
 
-// WithUnlinkChunkSize 设置批量删除时单个 Pipeline 的 UNLINK 命令数量。
-// 较大的 chunk 可减少网络往返，较小的 chunk 可降低单次请求体积和 Redis 侧瞬时压力。
+// WithUnlinkChunkSize 设置删除批次上限，默认 512，允许 1～10000 个 key。
 func WithUnlinkChunkSize(size int) RedisStoreOption {
 	return func(store *RedisStore) {
 		if size > 0 && size <= maxUnlinkChunkSize {
@@ -297,7 +316,7 @@ func WithUnlinkChunkSize(size int) RedisStoreOption {
 	}
 }
 
-// WithRedisEncoder 设置 Redis 复杂值序列化函数。
+// WithRedisEncoder 替换默认 JSON 编码器；编码器可能并发调用，原生标量成员会绕过它。
 func WithRedisEncoder(encoder Encoder) RedisStoreOption {
 	return func(store *RedisStore) {
 		if encoder != nil {
@@ -308,7 +327,7 @@ func WithRedisEncoder(encoder Encoder) RedisStoreOption {
 	}
 }
 
-// WithPipelineRetries 设置批量删除与覆盖写的瞬时失败重试次数。
+// WithPipelineRetries 设置额外重试次数，默认 1，允许 0～10；增量写不会自动重放。
 func WithPipelineRetries(retries int) RedisStoreOption {
 	return func(store *RedisStore) {
 		if retries >= 0 && retries <= maxPipelineRetries {
@@ -319,7 +338,7 @@ func WithPipelineRetries(retries int) RedisStoreOption {
 	}
 }
 
-// WithMaxCollectionReadCount 设置全量读取 Hash/List/Set/ZSet 前允许的最大成员数；默认5000，0表示显式不限制。
+// WithMaxCollectionReadCount 设置集合读取上限，默认 5000；0 关闭全量限制，分页仍限 1000。
 func WithMaxCollectionReadCount(limit int64) RedisStoreOption {
 	return func(store *RedisStore) {
 		if limit >= 0 {
@@ -330,7 +349,7 @@ func WithMaxCollectionReadCount(limit int64) RedisStoreOption {
 	}
 }
 
-// WithMaxCollectionWriteCount 设置单个 Entry 写入集合成员数上限；默认5000，0表示显式不限制。
+// WithMaxCollectionWriteCount 限制单 Entry 去重前的集合输入数量，默认 5000，0 关闭限制。
 func WithMaxCollectionWriteCount(limit int) RedisStoreOption {
 	return func(store *RedisStore) {
 		if limit >= 0 {
@@ -341,7 +360,7 @@ func WithMaxCollectionWriteCount(limit int) RedisStoreOption {
 	}
 }
 
-// WithDefaultJitterRatio 设置未显式配置 Jitter 时的默认 TTL 抖动比例；0 表示关闭默认抖动。
+// WithDefaultJitterRatio 设置 TTL 的默认附加抖动比例，范围 0～1；默认 0.1，0 关闭。
 func WithDefaultJitterRatio(ratio float64) RedisStoreOption {
 	return func(store *RedisStore) {
 		if ratio >= 0 && ratio <= maxDefaultJitterRatio && !math.IsNaN(ratio) && !math.IsInf(ratio, 0) {
@@ -352,12 +371,12 @@ func WithDefaultJitterRatio(ratio float64) RedisStoreOption {
 	}
 }
 
-// ApplyMutation 按“索引先加、业务写删原子提交”的故障安全顺序提交变更。
+// ApplyMutation 按索引登记、业务写入、旧值删除的顺序提交；失败不回滚已完成步骤。
 func (s *RedisStore) ApplyMutation(ctx context.Context, mutation StoreMutation) error {
 	if err := s.validate(); err != nil {
 		return errors.Tag(err)
 	}
-	deleteKeys := cleanRedisKeys(mutation.DeleteKeys) // deleteKeys 表示本次需要 UNLINK 的真实 Redis key
+	deleteKeys := cleanRedisKeys(mutation.DeleteKeys)
 	prepared, err := s.prepareWriteEntries(mutation.WriteEntries)
 	if err != nil {
 		return errors.Tag(err)
@@ -372,6 +391,13 @@ func (s *RedisStore) ApplyMutation(ctx context.Context, mutation StoreMutation) 
 	if len(guards) > 0 && len(prepared) > 1 {
 		return errors.Wrapf(ErrInvalidConfig, "带锁缓存变更最多写入一条Entry")
 	}
+	// 全量预检索引成员和 guard，避免后项非法时前项已经登记。
+	for _, indexMutation := range mutation.AddIndex {
+		if err := validatePrefixIndexMutation(indexMutation.IndexKey, indexMutation.TTL, guards, indexMutation.Keys); err != nil {
+			return errors.Tag(err)
+		}
+	}
+	// 先登记形成安全超集，后续业务写删失败也不会让索引漏掉已写 key。
 	for _, indexMutation := range mutation.AddIndex {
 		if err := s.addPrefixIndexKeysGuarded(ctx, indexMutation.IndexKey, indexMutation.TTL, guards, indexMutation.Keys...); err != nil {
 			return errors.Tag(err)
@@ -381,6 +407,7 @@ func (s *RedisStore) ApplyMutation(ctx context.Context, mutation StoreMutation) 
 		return nil
 	}
 	if len(guards) > 0 {
+		// 带锁业务写删共用 Lua 边界，owner 验证与副作用之间不能插入换锁。
 		var entry *preparedEntry
 		if len(prepared) == 1 {
 			entry = &prepared[0]
@@ -397,7 +424,7 @@ func (s *RedisStore) ApplyMutation(ctx context.Context, mutation StoreMutation) 
 	return nil
 }
 
-// validateMutation 拒绝会让故障安全顺序自相删除的数据重叠。
+// validateMutation 拒绝同 key 同时写入和删除，防止新值随旧数据清理。
 func validateMutation(deleteKeys []string, entries []preparedEntry) error {
 	writeKeys := make(map[string]struct{}, len(entries))
 	for _, entry := range entries {
@@ -411,7 +438,7 @@ func validateMutation(deleteKeys []string, entries []preparedEntry) error {
 	return nil
 }
 
-// ReplaceWithMarker 先写入 String marker，成功后再删除同槽旧缓存。
+// ReplaceWithMarker 在同一 Lua 中验证全部 owner、写 marker 并删除旧缓存；失锁不提交。
 func (s *RedisStore) ReplaceWithMarker(ctx context.Context, guards []LockGuard, marker Entry, deleteKeys ...string) error {
 	if err := s.validate(); err != nil {
 		return errors.Tag(err)
@@ -422,9 +449,6 @@ func (s *RedisStore) ReplaceWithMarker(ctx context.Context, guards []LockGuard, 
 	prepared, err := s.prepareWriteEntry(marker)
 	if err != nil {
 		return errors.Tag(err)
-	}
-	if prepared.ttl < 0 {
-		return errors.Errorf("缓存marker TTL不能小于0")
 	}
 	deleteKeys = uniqueSortedKeys(cleanRedisKeys(deleteKeys))
 	guards, err = cleanLockGuards(guards)
@@ -463,39 +487,36 @@ func (s *RedisStore) ReplaceWithMarker(ctx context.Context, guards []LockGuard, 
 	return nil
 }
 
-// validateSameRedisSlot 校验原子脚本涉及的全部 key 位于同一 Redis Cluster slot。
+// validateSameRedisSlot 按物理 key 的原始 hash tag 文本比较，不放行不同 tag 的槽号碰撞。
 func validateSameRedisSlot(keys []string) error {
-	var slotTag string
-	for _, key := range cleanRedisKeys(keys) {
-		tag := redisClusterHashTag(key)
-		if slotTag == "" {
-			slotTag = tag
-			continue
-		}
-		if tag != slotTag {
+	if len(keys) < 2 {
+		return nil
+	}
+	// 公开参数已在入口清理；SCAN 返回的空白或空 key 也是真实哈希输入，不能再次裁剪或跳过。
+	slotTag := redisClusterHashTag(keys[0])
+	for _, key := range keys[1:] {
+		if redisClusterHashTag(key) != slotTag {
 			return errors.Errorf("原子缓存变更包含跨slot key")
 		}
 	}
 	return nil
 }
 
-// unlinkKeys 使用 Pipeline 单 key UNLINK，返回真实删除数量并只重试未确认成功的命令。
+// unlinkKeys 用单 key UNLINK 支持跨槽删除，只重试失败或状态未知的命令。
+// 返回已确认的删除数；响应丢失后已删除的 key 无法从重试结果补计。
 func (s *RedisStore) unlinkKeys(ctx context.Context, client redis.UniversalClient, keys []string) (int64, error) {
 	if client == nil {
 		return 0, errors.Errorf("Redis客户端未初始化")
 	}
-	// chunkSize 控制单次 Pipeline 聚合的 UNLINK 命令数量，防止一次性提交过多 key 造成网络包和内存尖刺。
+	// 限制单批命令数；重试只保留未确认的 key，已确认删除数不重复累计。
 	chunkSize := s.unlinkChunkSize
 	if chunkSize <= 0 {
 		chunkSize = defaultUnlinkChunkSize
 	}
 	var deleted int64
 	for start := 0; start < len(keys); start += chunkSize {
-		end := start + chunkSize
-		if end > len(keys) {
-			end = len(keys)
-		}
-		pending := append([]string(nil), keys[start:end]...) // pending 只保留尚未确认执行成功的 key，避免重试后重复计数
+		end := min(start+chunkSize, len(keys))
+		pending := slices.Clone(keys[start:end])
 		var lastErr error
 		retries := min(max(s.pipelineRetries, 0), maxPipelineRetries)
 		for attempt := 0; len(pending) > 0; attempt++ {
@@ -545,7 +566,7 @@ func (s *RedisStore) unlinkKeys(ctx context.Context, client redis.UniversalClien
 	return deleted, nil
 }
 
-// Exists 判断 Redis key 是否存在。
+// Exists 忽略 key 两端空白，空 key 按不存在返回。
 func (s *RedisStore) Exists(ctx context.Context, key string) (bool, error) {
 	if err := s.validate(); err != nil {
 		return false, errors.Tag(err)
@@ -558,7 +579,7 @@ func (s *RedisStore) Exists(ctx context.Context, key string) (bool, error) {
 	return count > 0, errors.Tag(err)
 }
 
-// ExistsMulti 批量判断 Redis key 是否存在，返回 map 只包含传入的有效 key。
+// ExistsMulti 按清理后的 key 返回存在性；忽略空项，任一批失败都不返回部分结果。
 func (s *RedisStore) ExistsMulti(ctx context.Context, keys ...string) (map[string]bool, error) {
 	if err := s.validate(); err != nil {
 		return nil, errors.Tag(err)
@@ -590,7 +611,7 @@ func (s *RedisStore) ExistsMulti(ctx context.Context, keys ...string) (map[strin
 	return result, nil
 }
 
-// Read 按缓存类型读取 Redis 原始值。
+// Read 返回 Redis 字符串、字段或成员，不反序列化业务值；空集合与缺失 key 均视为未命中。
 func (s *RedisStore) Read(ctx context.Context, key string, typ CacheType) (any, error) {
 	if err := s.validate(); err != nil {
 		return nil, errors.Tag(err)
@@ -615,7 +636,7 @@ func (s *RedisStore) Read(ctx context.Context, key string, typ CacheType) (any, 
 	}
 }
 
-// readRefreshSnapshot 按 generation→业务值的固定顺序合并读穿热路径；不安全或未受限的集合回退通用 Store 路径。
+// readRefreshSnapshot 将完成代际与业务值配对，供等待者判断本轮刷新结果。
 func (s *RedisStore) readRefreshSnapshot(ctx context.Context, key string, typ CacheType, fields []string, resultKey string) (refreshSnapshot, bool, error) {
 	if err := s.validate(); err != nil {
 		return refreshSnapshot{}, true, errors.Tag(err)
@@ -642,6 +663,7 @@ func (s *RedisStore) readRefreshSnapshot(ctx context.Context, key string, typ Ca
 	switch {
 	case typ == TypeString:
 		pipe := s.client.Pipeline()
+		// 先读代际再读值，避免把刷新前的旧值配给后来发布的新代际。
 		resultCmd := pipe.Get(ctx, resultKey)
 		valueCmd := pipe.Get(ctx, key)
 		_, execErr := pipe.Exec(ctx)
@@ -664,6 +686,7 @@ func (s *RedisStore) readRefreshSnapshot(ctx context.Context, key string, typ Ca
 		}, true, nil
 	case typ == TypeHash && len(fields) > 0:
 		pipe := s.client.Pipeline()
+		// 固定字段同样先读代际，避免把旧字段值配给新代际。
 		resultCmd := pipe.Get(ctx, resultKey)
 		valueCmd := pipe.HMGet(ctx, key, fields...)
 		_, execErr := pipe.Exec(ctx)
@@ -686,12 +709,13 @@ func (s *RedisStore) readRefreshSnapshot(ctx context.Context, key string, typ Ca
 		}
 		return refreshSnapshot{
 			Value:       value,
-			ValueReady:  len(value) == len(fields),
+			ValueReady:  len(value) == len(fields), // HMGET 缺项不能作为本轮完整结果
 			Result:      result,
 			ResultReady: resultErr == nil,
 		}, true, nil
 	case isCollectionType(typ):
 		if s.maxCollectionReadCount <= 0 {
+			// 无界全读不进入受限 Lua，由调用方沿普通 Read 路径执行。
 			return refreshSnapshot{}, false, nil
 		}
 		values, valueReady, result, resultReady, err := s.readCollectionLimitedSnapshot(ctx, key, typ, resultKey)
@@ -711,7 +735,7 @@ func (s *RedisStore) readRefreshSnapshot(ctx context.Context, key string, typ Ca
 	}
 }
 
-// ReadPage 按缓存类型分页读取 Redis 原始值，避免大集合必须一次性全量读取。
+// ReadPage 按类型使用游标或闭区间读取；Hash Fields 优先，String 忽略分页选项。
 func (s *RedisStore) ReadPage(ctx context.Context, key string, typ CacheType, options ReadPageOptions) (ReadPageResult, error) {
 	if err := s.validate(); err != nil {
 		return ReadPageResult{}, errors.Tag(err)
@@ -801,21 +825,17 @@ func (s *RedisStore) ReleaseLock(ctx context.Context, key string, value string) 
 	return result > 0, nil
 }
 
-// writePreparedEntries 分批提交已完成编码和校验的写入计划。
+// writePreparedEntries 每批最多提交 256 条；任一批失败均不回滚已成功的命令。
 func (s *RedisStore) writePreparedEntries(ctx context.Context, entries []preparedEntry) error {
 	if len(entries) == 0 {
 		return nil
 	}
+	// 只有整次调用全为覆盖写才重放失败批次；重试复用编码值和 TTL 时长，但会重置到期时间。
 	retryable := preparedEntriesRetryable(entries)
-	// 分批提交避免单个 pipeline 过大导致的网络包过大、内存尖刺与 Redis 侧处理压力。
 	const chunkSize = defaultWriteBatchChunkSize
 	for start := 0; start < len(entries); start += chunkSize {
-		end := start + chunkSize
-		if end > len(entries) {
-			end = len(entries)
-		}
+		end := min(start+chunkSize, len(entries))
 		var finalCmds []pipelineCmd
-		// 即使 Exec 返回 nil，也要检查各命令的 Err，避免漏掉部分失败。
 		retries := 0
 		if retryable {
 			retries = s.pipelineRetries
@@ -840,7 +860,7 @@ func (s *RedisStore) writePreparedEntries(ctx context.Context, entries []prepare
 	return nil
 }
 
-// preparedEntriesRetryable 判断当前批量写是否允许自动重试。
+// preparedEntriesRetryable 对含增量写的整次调用禁用重放；状态未知时由调用方决定是否重新提交。
 func preparedEntriesRetryable(entries []preparedEntry) bool {
 	for _, entry := range entries {
 		if !entry.overwrite {
@@ -850,7 +870,7 @@ func preparedEntriesRetryable(entries []preparedEntry) bool {
 	return true
 }
 
-// prepareWriteEntries 在首条 Redis 命令前一次性完成所有值编码、边界校验和 TTL 计算。
+// prepareWriteEntries 在业务写删前完成所有 Entry 的编码和预检，避免后项无效时先写入前项。
 func (s *RedisStore) prepareWriteEntries(entries []Entry) ([]preparedEntry, error) {
 	prepared := make([]preparedEntry, 0, len(entries))
 	for _, entry := range entries {
@@ -863,7 +883,7 @@ func (s *RedisStore) prepareWriteEntries(entries []Entry) ([]preparedEntry, erro
 	return prepared, nil
 }
 
-// prepareWriteEntry 把单条 Entry 转换为可直接提交的写入计划。
+// prepareWriteEntry 生成自有写入计划，失败时不提交 Redis 命令。
 func (s *RedisStore) prepareWriteEntry(entry Entry) (preparedEntry, error) {
 	entry.Key = strings.TrimSpace(entry.Key)
 	if entry.Key == "" {
@@ -875,6 +895,7 @@ func (s *RedisStore) prepareWriteEntry(entry Entry) (preparedEntry, error) {
 	if err := validateEntryTTL(entry, s.defaultJitterRatio); err != nil {
 		return preparedEntry{}, errors.Tag(err)
 	}
+	// TTL 抖动只采样一次，分批和重试复用同一时长。
 	prepared := preparedEntry{
 		key:       entry.Key,
 		typ:       entry.Type,
@@ -884,43 +905,35 @@ func (s *RedisStore) prepareWriteEntry(entry Entry) (preparedEntry, error) {
 	if (prepared.typ == TypeString || prepared.typ == TypeList) && !prepared.overwrite {
 		return preparedEntry{}, errors.Wrapf(ErrInvalidConfig, "缓存key[%s]的类型[%s]不支持增量写入", entry.Key, entry.Type)
 	}
+	// 编码与复制前先检查输入数量，超限请求不能产生完整结果分配。
 	if count, ok := rawCollectionInputCount(entry.Type, entry.Value); ok {
 		if err := s.ensureCollectionWriteCount(entry.Key, entry.Type, count); err != nil {
 			return preparedEntry{}, errors.Tag(err)
 		}
 	}
+	// 各集合只负责填充对应容器；任一成员编码失败都丢弃整个预检结果。
+	var err error
 	switch entry.Type {
 	case TypeString:
 		value, err := s.encodeString(entry.Value)
 		prepared.stringValue = value
 		return prepared, errors.Tag(err)
 	case TypeHash:
-		values, err := s.normalizeMap(entry.Value)
-		if err != nil {
-			return preparedEntry{}, errors.Tag(err)
-		}
-		prepared.mapValues = values
-		return prepared, nil
+		prepared.mapValues, err = s.normalizeMap(entry.Value)
 	case TypeList, TypeSet:
-		values, err := s.normalizeSlice(entry.Value)
-		if err != nil {
-			return preparedEntry{}, errors.Tag(err)
-		}
-		prepared.values = values
-		return prepared, nil
+		prepared.values, err = s.normalizeSlice(entry.Value)
 	case TypeZSet:
-		values, err := s.normalizeZSet(entry.Value)
-		if err != nil {
-			return preparedEntry{}, errors.Tag(err)
-		}
-		prepared.zValues = values
-		return prepared, nil
+		prepared.zValues, err = s.normalizeZSet(entry.Value)
 	default:
 		return preparedEntry{}, errors.Errorf("不支持的Redis缓存类型: %s", entry.Type)
 	}
+	if err != nil {
+		return preparedEntry{}, errors.Tag(err)
+	}
+	return prepared, nil
 }
 
-// rawCollectionInputCount 在编码和复制前 O(1) 读取合法集合容器规模。
+// rawCollectionInputCount 在复制和编码前取容器长度；false 表示交由规范化步骤报告类型错误。
 func rawCollectionInputCount(typ CacheType, value any) (int, bool) {
 	if value == nil {
 		return 0, true
@@ -947,33 +960,48 @@ func rawCollectionInputCount(typ CacheType, value any) (int, bool) {
 	return 0, false
 }
 
-// enqueuePreparedWrite 把已准备的单条写入加入 Pipeline。
+// enqueuePreparedWrite 仅构造命令，不再次编码或执行；集合写入与 TTL 变更由同一 Lua 完成。
 func (s *RedisStore) enqueuePreparedWrite(ctx context.Context, pipe redis.Pipeliner, entry preparedEntry, cmds *[]pipelineCmd) {
 	if entry.typ == TypeString {
 		cmd := pipe.Set(ctx, entry.key, entry.stringValue, entry.ttl)
 		*cmds = append(*cmds, pipelineCmd{key: entry.key, cmd: cmd})
 		return
 	}
-	values := entry.values
-	if entry.typ == TypeHash {
-		values = make([]any, 0, len(entry.mapValues)*2)
+	valueCount := len(entry.values)
+	switch entry.typ {
+	case TypeHash:
+		valueCount = len(entry.mapValues) * 2
+	case TypeZSet:
+		valueCount = len(entry.zValues) * 2
+	}
+	// 类型与 TTL 占两个参数；字段和成员直接写入最终缓冲区，避免先展平再完整复制。
+	args := make([]any, 0, valueCount+2)
+	args = append(args, string(entry.typ), ttlMilliseconds(entry.ttl))
+	switch entry.typ {
+	case TypeHash:
 		for field, value := range entry.mapValues {
-			values = append(values, field, value)
+			args = append(args, field, value)
 		}
-	} else if entry.typ == TypeZSet {
-		values = make([]any, 0, len(entry.zValues)*2)
+	case TypeZSet:
 		for _, value := range entry.zValues {
-			values = append(values, value.Score, value.Member)
+			args = append(args, value.Score, value.Member)
 		}
+	default:
+		args = append(args, entry.values...)
 	}
+	var cmd *redis.Cmd
 	if entry.overwrite {
-		s.enqueueCollectionReplace(ctx, pipe, entry.key, entry.typ, entry.ttl, values, cmds)
-		return
+		// Lua 在同槽临时 key 完成构建后替换旧值，失败时保留原集合。
+		temporaryKey := collectionReplaceTempKey(entry.key)
+		cmd = pipe.Eval(ctx, replaceCollectionScript, []string{entry.key, temporaryKey}, args...)
+	} else {
+		// 空增量也执行 TTL 分支；TTL=0 必须 PERSIST，不能当作无操作跳过。
+		cmd = pipe.Eval(ctx, mutateCollectionScript, []string{entry.key}, args...)
 	}
-	s.enqueueCollectionMutation(ctx, pipe, entry.key, entry.typ, entry.ttl, values, cmds)
+	*cmds = append(*cmds, pipelineCmd{key: entry.key, cmd: cmd})
 }
 
-// validateEntryTTL 校验基础 TTL、显式抖动和默认抖动不会产生非法时长。
+// validateEntryTTL 拒绝负时长及抖动相加溢出；TTL=0 表示持久化，不允许显式抖动。
 func validateEntryTTL(entry Entry, defaultRatio float64) error {
 	if entry.TTL < 0 || entry.Jitter < 0 {
 		return errors.Errorf("缓存TTL和Jitter不能为负数")
@@ -1019,9 +1047,9 @@ func execAndCheckPipeline(ctx context.Context, pipe redis.Pipeliner, cmds []pipe
 	return nil
 }
 
-// failedPipelineKeys 提取 Pipeline 中失败命令关联的 key，并做排序去重，便于错误日志定位。
+// failedPipelineKeys 仅收集命令明确报错的 key；不会推断 Exec 失败时其它命令是否已生效。
 func failedPipelineKeys(cmds []pipelineCmd) []string {
-	failed := make([]string, 0, 8) // failed 表示 Pipeline 中明确返回错误的 key 列表
+	failed := make([]string, 0, 8)
 	for _, cmd := range cmds {
 		if cmd.cmd.Err() != nil {
 			failed = append(failed, cmd.key)
@@ -1030,29 +1058,23 @@ func failedPipelineKeys(cmds []pipelineCmd) []string {
 	return uniqueSortedKeys(failed)
 }
 
-// execPipelineWithRetry 对可安全重试的 pipeline 做轻量重试，吸收瞬时网络/路由抖动。
+// execPipelineWithRetry 按次数重试所有执行错误；调用方负责保证重放安全，取消可打断退避。
 func execPipelineWithRetry(ctx context.Context, retries int, exec func() error) error {
 	retries = min(max(retries, 0), maxPipelineRetries)
-	var lastErr error
 	for attempt := 0; ; attempt++ {
 		if attempt > 0 {
 			if err := waitWithContext(ctx, pipelineRetryDelay(attempt)); err != nil {
 				return errors.Tag(err)
 			}
 		}
-		if err := exec(); err != nil {
-			lastErr = err
-			if attempt >= retries {
-				break
-			}
-			continue
+		err := exec()
+		if err == nil || attempt >= retries {
+			return errors.Tag(err)
 		}
-		return nil
 	}
-	return errors.Tag(lastErr)
 }
 
-// pipelineRetryDelay 返回 pipeline 第 N 次重试前的退避时长。
+// pipelineRetryDelay 从 10ms 指数退避，最高 80ms；attempt 从 1 计数。
 func pipelineRetryDelay(attempt int) time.Duration {
 	delay := 10 * time.Millisecond
 	for i := 1; i < attempt; i++ {
@@ -1064,25 +1086,6 @@ func pipelineRetryDelay(attempt int) time.Duration {
 	return delay
 }
 
-// enqueueCollectionMutation 使用单 key Lua 原子提交增量集合写入与TTL语义。
-func (s *RedisStore) enqueueCollectionMutation(ctx context.Context, pipe redis.Pipeliner, key string, typ CacheType, ttl time.Duration, values []any, cmds *[]pipelineCmd) {
-	args := make([]any, 0, len(values)+2)
-	args = append(args, string(typ), ttlMilliseconds(ttl))
-	args = append(args, values...)
-	cmd := pipe.Eval(ctx, mutateCollectionScript, []string{key}, args...)
-	*cmds = append(*cmds, pipelineCmd{key: key, cmd: cmd})
-}
-
-// enqueueCollectionReplace 先在同槽临时 key 构建集合，再由 Lua 原子替换目标 key。
-func (s *RedisStore) enqueueCollectionReplace(ctx context.Context, pipe redis.Pipeliner, key string, typ CacheType, ttl time.Duration, values []any, cmds *[]pipelineCmd) {
-	args := make([]any, 0, len(values)+2)
-	args = append(args, string(typ), ttlMilliseconds(ttl))
-	args = append(args, values...)
-	temporaryKey := collectionReplaceTempKey(key)
-	cmd := pipe.Eval(ctx, replaceCollectionScript, []string{key, temporaryKey}, args...)
-	*cmds = append(*cmds, pipelineCmd{key: key, cmd: cmd})
-}
-
 // collectionReplaceTempKey 生成与目标同槽且低碰撞的集合替换临时 key。
 func collectionReplaceTempKey(key string) string {
 	var token uint64
@@ -1092,7 +1095,7 @@ func collectionReplaceTempKey(key string) string {
 	return tablecacheMetaKey(fmt.Sprintf("replace:%016x", token), key)
 }
 
-// readString 读取 String 缓存。
+// readString 区分空字符串命中与 key 不存在；仅后者返回 ErrCacheMiss。
 func (s *RedisStore) readString(ctx context.Context, key string) (string, error) {
 	value, err := s.client.Get(ctx, key).Result()
 	if err == redis.Nil {
@@ -1156,21 +1159,14 @@ func (s *RedisStore) readCollectionLimitedSnapshot(ctx context.Context, key stri
 	}
 }
 
-// readHash 读取 Hash 缓存。
+// readHash 在启用上限时由 Lua 同时检查 HLEN 和取值，避免并发增长绕过限制。
 func (s *RedisStore) readHash(ctx context.Context, key string) (map[string]string, error) {
 	if s.maxCollectionReadCount > 0 {
 		values, err := s.readCollectionLimited(ctx, key, TypeHash)
 		if err != nil {
 			return nil, errors.Tag(err)
 		}
-		if len(values)%2 != 0 {
-			return nil, errors.Errorf("缓存key[%s]Hash读取结果字段不完整", key)
-		}
-		result := make(map[string]string, len(values)/2)
-		for index := 0; index < len(values); index += 2 {
-			result[redisValueToString(values[index])] = redisValueToString(values[index+1])
-		}
-		return result, nil
+		return decodeHashValues(key, values)
 	}
 	value, err := s.client.HGetAll(ctx, key).Result()
 	if err != nil {
@@ -1182,18 +1178,14 @@ func (s *RedisStore) readHash(ctx context.Context, key string) (map[string]strin
 	return value, nil
 }
 
-// readList 读取 List 缓存。
+// readList 按列表顺序返回成员；空结果视为未命中。
 func (s *RedisStore) readList(ctx context.Context, key string) ([]string, error) {
 	if s.maxCollectionReadCount > 0 {
 		values, err := s.readCollectionLimited(ctx, key, TypeList)
 		if err != nil {
 			return nil, errors.Tag(err)
 		}
-		result := make([]string, 0, len(values))
-		for _, value := range values {
-			result = append(result, redisValueToString(value))
-		}
-		return result, nil
+		return decodeStringMembers(values), nil
 	}
 	value, err := s.client.LRange(ctx, key, 0, -1).Result()
 	if err != nil {
@@ -1205,18 +1197,14 @@ func (s *RedisStore) readList(ctx context.Context, key string) ([]string, error)
 	return value, nil
 }
 
-// readSet 读取 Set 缓存。
+// readSet 返回顺序不固定；空结果视为未命中。
 func (s *RedisStore) readSet(ctx context.Context, key string) ([]string, error) {
 	if s.maxCollectionReadCount > 0 {
 		values, err := s.readCollectionLimited(ctx, key, TypeSet)
 		if err != nil {
 			return nil, errors.Tag(err)
 		}
-		result := make([]string, 0, len(values))
-		for _, value := range values {
-			result = append(result, redisValueToString(value))
-		}
-		return result, nil
+		return decodeStringMembers(values), nil
 	}
 	value, err := s.client.SMembers(ctx, key).Result()
 	if err != nil {
@@ -1228,25 +1216,14 @@ func (s *RedisStore) readSet(ctx context.Context, key string) ([]string, error) 
 	return value, nil
 }
 
-// readZSet 读取 ZSet 缓存。
+// readZSet 按 Redis 分数顺序返回成员，拒绝不完整或非法分数响应。
 func (s *RedisStore) readZSet(ctx context.Context, key string) ([]ZMember, error) {
 	if s.maxCollectionReadCount > 0 {
 		values, err := s.readCollectionLimited(ctx, key, TypeZSet)
 		if err != nil {
 			return nil, errors.Tag(err)
 		}
-		if len(values)%2 != 0 {
-			return nil, errors.Errorf("缓存key[%s]ZSet读取结果成员不完整", key)
-		}
-		result := make([]ZMember, 0, len(values)/2)
-		for index := 0; index < len(values); index += 2 {
-			score, parseErr := strconv.ParseFloat(redisValueToString(values[index+1]), 64)
-			if parseErr != nil {
-				return nil, errors.Wrapf(parseErr, "缓存key[%s]ZSet分数返回值无效", key)
-			}
-			result = append(result, ZMember{Member: redisValueToString(values[index]), Score: score})
-		}
-		return result, nil
+		return decodeZSetValues(key, values)
 	}
 	value, err := s.client.ZRangeWithScores(ctx, key, 0, -1).Result()
 	if err != nil {
@@ -1262,7 +1239,7 @@ func (s *RedisStore) readZSet(ctx context.Context, key string) ([]ZMember, error
 	return result, nil
 }
 
-// readHashPage 分页读取 Hash；指定 Fields 时优先读取固定字段。
+// readHashPage 的固定字段读取只返回存在项；HSCAN 空页且游标非零时仍需继续。
 func (s *RedisStore) readHashPage(ctx context.Context, key string, options ReadPageOptions) (ReadPageResult, error) {
 	fields := options.Fields
 	if len(fields) > 0 {
@@ -1287,10 +1264,11 @@ func (s *RedisStore) readHashPage(ctx context.Context, key string, options ReadP
 	if err != nil {
 		return ReadPageResult{}, errors.Tag(err)
 	}
-	result := make(map[string]string, len(values)/2)
+	// COUNT 只是扫描提示，紧凑编码可能整包返回；先检查实际规模，再分配结果 map。
 	if int64(len(values)/2) > s.collectionPageLimit() {
 		return ReadPageResult{}, errors.Wrapf(ErrCollectionTooLarge, "缓存key[%s]Hash分页结果超过上限[%d]", key, s.collectionPageLimit())
 	}
+	result := make(map[string]string, len(values)/2)
 	for index := 0; index+1 < len(values); index += 2 {
 		result[values[index]] = values[index+1]
 	}
@@ -1300,7 +1278,7 @@ func (s *RedisStore) readHashPage(ctx context.Context, key string, options ReadP
 	return ReadPageResult{Value: result, Cursor: cursor}, nil
 }
 
-// readListPage 分页读取 List。
+// readListPage 使用含两端的下标范围，空页返回 ErrCacheMiss。
 func (s *RedisStore) readListPage(ctx context.Context, key string, options ReadPageOptions) (ReadPageResult, error) {
 	start, stop, err := s.normalizeRange(options)
 	if err != nil {
@@ -1316,7 +1294,7 @@ func (s *RedisStore) readListPage(ctx context.Context, key string, options ReadP
 	return ReadPageResult{Value: values}, nil
 }
 
-// readSetPage 使用 SSCAN 分页读取 Set。
+// readSetPage 的 COUNT 仅为 Redis 扫描提示；结果仍检查硬上限，空页可带非零游标。
 func (s *RedisStore) readSetPage(ctx context.Context, key string, options ReadPageOptions) (ReadPageResult, error) {
 	count := s.readPageCount(options.Count)
 	values, cursor, err := s.client.SScan(ctx, key, options.Cursor, options.Match, count).Result()
@@ -1332,7 +1310,7 @@ func (s *RedisStore) readSetPage(ctx context.Context, key string, options ReadPa
 	return ReadPageResult{Value: values, Cursor: cursor}, nil
 }
 
-// readZSetPage 分页读取 ZSet。
+// readZSetPage 使用按分数排序后的排名闭区间，空页返回 ErrCacheMiss。
 func (s *RedisStore) readZSetPage(ctx context.Context, key string, options ReadPageOptions) (ReadPageResult, error) {
 	start, stop, err := s.normalizeRange(options)
 	if err != nil {
@@ -1352,7 +1330,7 @@ func (s *RedisStore) readZSetPage(ctx context.Context, key string, options ReadP
 	return ReadPageResult{Value: result}, nil
 }
 
-// normalizeRange 收敛范围读取参数，并拒绝负数或超过单页上限的范围。
+// normalizeRange 返回 Redis 所需的非负闭区间，并拒绝超过单页上限的请求。
 func (s *RedisStore) normalizeRange(options ReadPageOptions) (int64, int64, error) {
 	start := options.Start
 	if start < 0 || options.Stop < 0 {
@@ -1360,6 +1338,7 @@ func (s *RedisStore) normalizeRange(options ReadPageOptions) (int64, int64, erro
 	}
 	stop := options.Stop
 	if stop == 0 {
+		// Stop=0 表示未指定终点，按 Count 推导时先防止 int64 溢出。
 		count := s.readPageCount(options.Count)
 		const maxInt64 = int64(1<<63 - 1)
 		if count-1 > maxInt64-start {
@@ -1377,7 +1356,7 @@ func (s *RedisStore) normalizeRange(options ReadPageOptions) (int64, int64, erro
 	return start, stop, nil
 }
 
-// validateReadPageOptions 校验集合分页参数不超过硬上限。
+// validateReadPageOptions 校验请求规模；Count<=0 留给默认值处理，Start/Stop 不支持负索引。
 func (s *RedisStore) validateReadPageOptions(options ReadPageOptions) error {
 	limit := s.collectionPageLimit()
 	if options.Count > limit {
@@ -1392,7 +1371,7 @@ func (s *RedisStore) validateReadPageOptions(options ReadPageOptions) error {
 	return nil
 }
 
-// collectionPageLimit 返回集合分页读取的单页硬上限。
+// collectionPageLimit 在全量读取不限量时仍保留 1000 的分页及字段操作上限。
 func (s *RedisStore) collectionPageLimit() int64 {
 	if s.maxCollectionReadCount > 0 {
 		return s.maxCollectionReadCount
@@ -1400,7 +1379,7 @@ func (s *RedisStore) collectionPageLimit() int64 {
 	return defaultCollectionPageCount
 }
 
-// readPageCount 返回调用方请求或默认收敛后的分页数量。
+// readPageCount 保留正数请求；非正数使用不超过单页上限的默认 COUNT。
 func (s *RedisStore) readPageCount(count int64) int64 {
 	if count > 0 {
 		return count
@@ -1408,7 +1387,7 @@ func (s *RedisStore) readPageCount(count int64) int64 {
 	return min(defaultScanCount, s.collectionPageLimit())
 }
 
-// redisValueToString 把 HMGET 返回值转换成字符串。
+// redisValueToString 兼容直接命令和 Lua 的字符串、字节或数值响应，不解码业务 JSON。
 func redisValueToString(value any) string {
 	switch data := value.(type) {
 	case string:
@@ -1420,7 +1399,7 @@ func redisValueToString(value any) string {
 	}
 }
 
-// redisOptionalString 解析 Redis 可空字符串结果。
+// redisOptionalString 将 nil 和 Lua false 视为缺失，保留空字符串命中。
 func redisOptionalString(value any) (string, bool) {
 	if value == nil {
 		return "", false
@@ -1431,43 +1410,58 @@ func redisOptionalString(value any) (string, bool) {
 	return redisValueToString(value), true
 }
 
-// decodeCollectionValues 把受限集合脚本的扁平结果转换成公开读取值。
+// decodeCollectionValues 与普通读取共用转换规则，保证完成代际快照的值类型和错误判断一致。
 func decodeCollectionValues(key string, typ CacheType, values []any) (any, error) {
 	switch typ {
 	case TypeHash:
-		if len(values)%2 != 0 {
-			return nil, errors.Errorf("缓存key[%s]Hash读取结果字段不完整", key)
-		}
-		result := make(map[string]string, len(values)/2)
-		for index := 0; index < len(values); index += 2 {
-			result[redisValueToString(values[index])] = redisValueToString(values[index+1])
-		}
-		return result, nil
+		return decodeHashValues(key, values)
 	case TypeList, TypeSet:
-		result := make([]string, 0, len(values))
-		for _, value := range values {
-			result = append(result, redisValueToString(value))
-		}
-		return result, nil
+		return decodeStringMembers(values), nil
 	case TypeZSet:
-		if len(values)%2 != 0 {
-			return nil, errors.Errorf("缓存key[%s]ZSet读取结果成员不完整", key)
-		}
-		result := make([]ZMember, 0, len(values)/2)
-		for index := 0; index < len(values); index += 2 {
-			score, err := strconv.ParseFloat(redisValueToString(values[index+1]), 64)
-			if err != nil {
-				return nil, errors.Wrapf(err, "缓存key[%s]ZSet分数返回值无效", key)
-			}
-			result = append(result, ZMember{Member: redisValueToString(values[index]), Score: score})
-		}
-		return result, nil
+		return decodeZSetValues(key, values)
 	default:
 		return nil, errors.Errorf("不支持的Redis集合类型: %s", typ)
 	}
 }
 
-// ensureCollectionWriteCount 检查单 Entry 集合写入规模。
+// decodeHashValues 按 field/value 成对读取，拒绝字段缺值的响应，不解码业务 JSON。
+func decodeHashValues(key string, values []any) (map[string]string, error) {
+	if len(values)%2 != 0 {
+		return nil, errors.Errorf("缓存key[%s]Hash读取结果字段不完整", key)
+	}
+	result := make(map[string]string, len(values)/2)
+	for index := 0; index < len(values); index += 2 {
+		result[redisValueToString(values[index])] = redisValueToString(values[index+1])
+	}
+	return result, nil
+}
+
+// decodeStringMembers 保留 Redis 的成员顺序和空字符串，List 不去重，Set 不另行排序。
+func decodeStringMembers(values []any) []string {
+	result := make([]string, len(values))
+	for index, value := range values {
+		result[index] = redisValueToString(value)
+	}
+	return result
+}
+
+// decodeZSetValues 按 member/score 成对读取并保留排名顺序，分数解析失败时不返回半份结果。
+func decodeZSetValues(key string, values []any) ([]ZMember, error) {
+	if len(values)%2 != 0 {
+		return nil, errors.Errorf("缓存key[%s]ZSet读取结果成员不完整", key)
+	}
+	result := make([]ZMember, 0, len(values)/2)
+	for index := 0; index < len(values); index += 2 {
+		score, err := strconv.ParseFloat(redisValueToString(values[index+1]), 64)
+		if err != nil {
+			return nil, errors.Wrapf(err, "缓存key[%s]ZSet分数返回值无效", key)
+		}
+		result = append(result, ZMember{Member: redisValueToString(values[index]), Score: score})
+	}
+	return result, nil
+}
+
+// ensureCollectionWriteCount 按输入数量检查单 Entry 上限，Set/ZSet 尚未在 Redis 去重。
 func (s *RedisStore) ensureCollectionWriteCount(key string, typ CacheType, count int) error {
 	if s.maxCollectionWriteCount <= 0 || !isCollectionType(typ) {
 		return nil
@@ -1478,7 +1472,7 @@ func (s *RedisStore) ensureCollectionWriteCount(key string, typ CacheType, count
 	return nil
 }
 
-// encodeString 把 String 缓存值转换成字符串，复杂结构统一 JSON 化。
+// encodeString 将 nil 记为空串，原样保留字符串和字节内容；其它类型使用配置的编码器。
 func (s *RedisStore) encodeString(value any) (string, error) {
 	if value == nil {
 		return "", nil
@@ -1493,7 +1487,7 @@ func (s *RedisStore) encodeString(value any) (string, error) {
 	}
 }
 
-// normalizeMap 把任意 map 结构转换成 Redis HSet 可接受的 map[string]any。
+// normalizeMap 复制字符串 key 的 map 并编码成员；nil 视为空 Hash，不改写输入 map。
 func (s *RedisStore) normalizeMap(value any) (map[string]any, error) {
 	if value == nil {
 		return map[string]any{}, nil
@@ -1516,17 +1510,19 @@ func (s *RedisStore) normalizeMap(value any) (map[string]any, error) {
 		return nil, errors.Errorf("Hash缓存值必须使用字符串类型的map key")
 	}
 	result := make(map[string]any, refValue.Len())
-	for _, mapKey := range refValue.MapKeys() {
-		item, err := s.encodeRedisValue(refValue.MapIndex(mapKey).Interface())
+	// 逐项编码，避免为全量字段额外保留反射 key 切片。
+	iterator := refValue.MapRange()
+	for iterator.Next() {
+		item, err := s.encodeRedisValue(iterator.Value().Interface())
 		if err != nil {
 			return nil, errors.Tag(err)
 		}
-		result[mapKey.String()] = item
+		result[iterator.Key().String()] = item
 	}
 	return result, nil
 }
 
-// encodeMapValues 对 map 值做复杂类型序列化。
+// encodeMapValues 写入新 map，避免编码结果覆盖调用方的原始成员。
 func (s *RedisStore) encodeMapValues(value map[string]any) (map[string]any, error) {
 	result := make(map[string]any, len(value))
 	for field, item := range value {
@@ -1539,7 +1535,7 @@ func (s *RedisStore) encodeMapValues(value map[string]any) (map[string]any, erro
 	return result, nil
 }
 
-// normalizeSlice 把数组或切片转换成 Redis List/Set 可接受的参数数组。
+// normalizeSlice 复制数组或切片并保留顺序、重复项；nil 视为空集合。
 func (s *RedisStore) normalizeSlice(value any) ([]any, error) {
 	if value == nil {
 		return []any{}, nil
@@ -1575,7 +1571,7 @@ func (s *RedisStore) normalizeSlice(value any) ([]any, error) {
 	return result, nil
 }
 
-// encodeSliceValues 对切片值做复杂类型序列化。
+// encodeSliceValues 将编码结果写入新切片，不覆盖输入元素；字节成员仍共享缓冲区。
 func (s *RedisStore) encodeSliceValues(value []any) ([]any, error) {
 	result := make([]any, 0, len(value))
 	for _, item := range value {
@@ -1588,7 +1584,7 @@ func (s *RedisStore) encodeSliceValues(value []any) ([]any, error) {
 	return result, nil
 }
 
-// normalizeZSet 把 ZSet 输入转换成 go-redis Z 结构。
+// normalizeZSet 接受 []ZMember 或 map[string]float64，拒绝非有限分数；nil 视为空集合。
 func (s *RedisStore) normalizeZSet(value any) ([]redis.Z, error) {
 	if value == nil {
 		return []redis.Z{}, nil
@@ -1620,7 +1616,7 @@ func (s *RedisStore) normalizeZSet(value any) ([]redis.Z, error) {
 	return nil, errors.Errorf("ZSet缓存值必须是[]ZMember或map[string]float64")
 }
 
-// encodeRedisValue 把 Redis 成员值转换成可安全写入的标量或 JSON 字符串。
+// encodeRedisValue 仅编码 go-redis 不能直接写入的成员，保持原生标量的存储形状。
 func (s *RedisStore) encodeRedisValue(value any) (any, error) {
 	if value == nil {
 		return "", nil
@@ -1629,6 +1625,7 @@ func (s *RedisStore) encodeRedisValue(value any) (any, error) {
 	case string, []byte, int, int8, int16, int32, int64,
 		uint, uint8, uint16, uint32, uint64,
 		float32, float64, bool:
+		// []byte 仍引用调用方缓冲区，提交完成前调用方不得修改。
 		return value, nil
 	default:
 		return s.encoder(value)
@@ -1644,7 +1641,7 @@ func defaultEncoder(value any) (string, error) {
 	return string(body), nil
 }
 
-// jitterDurationWithDefault 给基础 TTL 增加抖动；未传显式 jitter 时按默认比例计算。
+// jitterDurationWithDefault 只增加 TTL，附加范围为 [0, jitter)；基础值非正时返回 0。
 func jitterDurationWithDefault(base time.Duration, jitter time.Duration, defaultRatio float64) time.Duration {
 	if base <= 0 {
 		return 0
@@ -1666,19 +1663,15 @@ func jitterDurationWithDefault(base time.Duration, jitter time.Duration, default
 	return base + time.Duration(randv2.Int64N(int64(jitter)))
 }
 
-// ttlMilliseconds 把 Go TTL 转换成 Redis PEXPIRE 使用的毫秒值，并向上保留亚毫秒 TTL。
+// ttlMilliseconds 截断不足 1ms 的尾数，但正数最小保留 1ms；非正数返回 0。
 func ttlMilliseconds(ttl time.Duration) int64 {
 	if ttl <= 0 {
 		return 0
 	}
-	milliseconds := ttl.Milliseconds()
-	if milliseconds <= 0 {
-		return 1
-	}
-	return milliseconds
+	return max(1, ttl.Milliseconds())
 }
 
-// entryShouldOverwrite 判断当前写入是否需要先异步删除旧 key。
+// entryShouldOverwrite 默认全量覆盖；显式 false 选择保留旧成员的增量语义。
 func entryShouldOverwrite(entry Entry) bool {
 	if entry.Overwrite == nil {
 		return true

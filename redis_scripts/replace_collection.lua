@@ -1,3 +1,6 @@
+-- KEYS=[业务key, 同槽临时key]；ARGV=[hash/list/set/zset, TTL毫秒, 值...]，Hash为[field,value...]，ZSet为[score,member...]。
+-- 成功返回1；空集合删除旧key，TTL=0表示持久化；非法参数返回Redis error。
+
 local target = KEYS[1]
 local temporary = KEYS[2]
 local kind = ARGV[1]
@@ -27,58 +30,23 @@ if kind == "zset" then
 	end
 end
 
+-- 先在临时 key 构建集合，全部批次完成前不清旧目标。
 redis.call("unlink", temporary)
 
-local function flush(command, values)
-	if #values > 0 then
-		redis.call(command, temporary, unpack(values))
-		-- 中途运行时错误只会留下短 TTL 临时 key，目标旧值保持不变。
-		redis.call("pexpire", temporary, 60000)
-	end
-end
-
+local command = "zadd"
 if kind == "hash" then
-	local batch = {}
-	for i = 3, #ARGV, 2 do
-		batch[#batch + 1] = ARGV[i]
-		batch[#batch + 1] = ARGV[i + 1]
-		if #batch >= 256 then
-			flush("hset", batch)
-			batch = {}
-		end
-	end
-	flush("hset", batch)
+	command = "hset"
 elseif kind == "list" then
-	local batch = {}
-	for i = 3, #ARGV do
-		batch[#batch + 1] = ARGV[i]
-		if #batch >= 256 then
-			flush("rpush", batch)
-			batch = {}
-		end
-	end
-	flush("rpush", batch)
+	command = "rpush"
 elseif kind == "set" then
-	local batch = {}
-	for i = 3, #ARGV do
-		batch[#batch + 1] = ARGV[i]
-		if #batch >= 256 then
-			flush("sadd", batch)
-			batch = {}
-		end
-	end
-	flush("sadd", batch)
-else
-	local batch = {}
-	for i = 3, #ARGV, 2 do
-		batch[#batch + 1] = ARGV[i]
-		batch[#batch + 1] = ARGV[i + 1]
-		if #batch >= 256 then
-			flush("zadd", batch)
-			batch = {}
-		end
-	end
-	flush("zadd", batch)
+	command = "sadd"
+end
+-- 直接展开 ARGV 的固定窗口，避免逐成员复制；256 为偶数，不会拆开 Hash/ZSet 的参数对。
+for first = 3, #ARGV, 256 do
+	local last = math.min(first + 255, #ARGV)
+	redis.call(command, temporary, unpack(ARGV, first, last))
+	-- 后续批次失败时，已建临时集合在 60 秒内自动回收。
+	redis.call("pexpire", temporary, 60000)
 end
 
 if #ARGV == 2 then
@@ -91,9 +59,11 @@ end
 if redis.call("exists", temporary) ~= 1 then
 	return redis.error_reply("temporary collection missing")
 end
+-- 先异步释放旧集合，避免 RENAME 同步回收大值。
 redis.call("unlink", target)
 redis.call("rename", temporary, target)
 if ttl == 0 then
+	-- RENAME 会继承临时 key 的回收 TTL，持久化写入必须清掉它。
 	redis.call("persist", target)
 end
 return 1

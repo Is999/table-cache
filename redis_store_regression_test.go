@@ -5,7 +5,8 @@ import (
 	stdErrors "errors"
 	"fmt"
 	"math"
-	"net"
+	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -26,12 +27,12 @@ func (s *RedisStore) writeBatch(ctx context.Context, entries []Entry) error {
 	return s.ApplyMutation(ctx, StoreMutation{WriteEntries: entries})
 }
 
-// addPrefixIndexKeys 为索引回归测试写入无锁成员。
+// addPrefixIndexKeys 仅构造历史或故障索引快照，直达内部写入，不覆盖公开入口的 guard 与 TTL 校验。
 func (s *RedisStore) addPrefixIndexKeys(ctx context.Context, indexKey string, ttl time.Duration, keys ...string) error {
 	if err := s.validate(); err != nil {
 		return errors.Tag(err)
 	}
-	return s.addPrefixIndexKeysGuarded(ctx, indexKey, ttl, nil, keys...)
+	return s.addPrefixIndexKeysGuardedInternal(ctx, strings.TrimSpace(indexKey), ttl, uniqueSortedKeys(cleanRedisKeys(keys)), nil)
 }
 
 // addPrefixIndexKeysInternal 为索引故障测试直接写入已清洗成员。
@@ -80,6 +81,7 @@ func (s *RedisStore) deletePattern(ctx context.Context, pattern string, count in
 					break
 				}
 			}
+			// 删除会改变 SCAN 布局，完整空轮后才确认测试命名空间已清空。
 			if candidates == 0 {
 				deleted.Add(total)
 				return nil
@@ -89,33 +91,87 @@ func (s *RedisStore) deletePattern(ctx context.Context, pattern string, count in
 	return deleted.Load(), errors.Tag(err)
 }
 
-// TestRedisStoreReplaceWithMarker 验证 marker 脚本写入成功后会删除全部同槽旧 key。
+// TestRedisStoreReplaceWithMarker 验证空列表及跨批删除保留锁、marker 和未请求项，失效 owner 不产生写删。
 func TestRedisStoreReplaceWithMarker(t *testing.T) {
-	ctx := context.Background()
-	server := runStandaloneRedis(t)
-	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
-	store := NewRedisStore(client, WithDefaultJitterRatio(0))
-	businessKey := "hidden-fault:1"
-	markerKey := tablecacheMetaKey("empty", businessKey)
-	deleteKeys := []string{
-		businessKey,
-		tablecacheMetaKey("empty_collection", businessKey),
-		tablecacheMetaKey("empty_fields", businessKey),
-	}
-	for _, key := range deleteKeys {
-		if err := client.Set(ctx, key, "old", time.Hour).Err(); err != nil {
-			t.Fatalf("Set(%s) error = %v", key, err)
-		}
-	}
-	marker := Entry{Key: markerKey, Type: TypeString, Value: "empty", TTL: time.Minute}
-	if err := store.ReplaceWithMarker(ctx, acquireTestLockGuard(t, store, marker.Key), marker, deleteKeys...); err != nil {
-		t.Fatalf("ReplaceWithMarker() error = %v", err)
-	}
-	if got := client.Get(ctx, markerKey).Val(); got != "empty" {
-		t.Fatalf("marker = %q, want empty", got)
-	}
-	if exists := client.Exists(ctx, deleteKeys...).Val(); exists != 0 {
-		t.Fatalf("old keys exists = %d, want 0", exists)
+	for _, topology := range []string{"memory", "single", "cluster"} {
+		t.Run(topology, func(t *testing.T) {
+			client := collectionTestClient(t, topology)
+			store := NewRedisStore(client, WithDefaultJitterRatio(0))
+			for _, count := range []int{0, 255, 256, 257, 513} {
+				for _, ttl := range []time.Duration{0, time.Minute} {
+					t.Run(fmt.Sprintf("count=%d/ttl=%s", count, ttl), func(t *testing.T) {
+						ctx := t.Context()
+						prefix := "itc:{marker:" + newLockValue() + "}:"
+						markerKey, keepKey := prefix+"marker", prefix+"keep"
+						guards := []LockGuard{
+							{Key: prefix + "lock:1", Owner: "owner:1"},
+							{Key: prefix + "lock:2", Owner: "owner:2"},
+						}
+						deleteKeys := make([]string, count)
+						for index := range deleteKeys {
+							deleteKeys[index] = fmt.Sprintf("%sold:%04d", prefix, count-index)
+						}
+						// 所有 key 使用本次随机 tag；清理在客户端关闭前执行，且不受测试 context 取消影响。
+						cleanupKeys := append(slices.Clone(deleteKeys), markerKey, keepKey, guards[0].Key, guards[1].Key, prefix+"missing")
+						t.Cleanup(func() {
+							cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+							defer cancel()
+							if err := client.Unlink(cleanupCtx, cleanupKeys...).Err(); err != nil {
+								t.Errorf("clean marker keys: %v", err)
+							}
+						})
+						pipe := client.Pipeline()
+						for _, key := range deleteKeys {
+							pipe.Set(ctx, key, "old", time.Hour)
+						}
+						pipe.Set(ctx, keepKey, "untouched", time.Hour)
+						for _, guard := range guards {
+							pipe.Set(ctx, guard.Key, guard.Owner, time.Minute)
+						}
+						if _, err := pipe.Exec(ctx); err != nil {
+							t.Fatal(err)
+						}
+						// 重复项、空白和缺失项不应改变物理删除范围，调用方输入顺序也必须保留。
+						if count > 0 {
+							deleteKeys = append(deleteKeys, " "+deleteKeys[0]+" ", prefix+"missing", " ")
+						}
+						before := slices.Clone(deleteKeys)
+						marker := Entry{Key: markerKey, Type: TypeString, Value: "empty", TTL: ttl}
+						staleGuards := slices.Clone(guards)
+						staleGuards[1].Owner = "expired-owner"
+						if err := store.ReplaceWithMarker(ctx, staleGuards, marker, deleteKeys...); !stdErrors.Is(err, ErrRefreshLockLost) {
+							t.Fatalf("stale owner error = %v, want ErrRefreshLockLost", err)
+						}
+						if exists, err := client.Exists(ctx, cleanupKeys...).Result(); err != nil || exists != int64(count+3) {
+							t.Fatalf("keys after rejected marker = %d, %v; want %d, nil", exists, err, count+3)
+						}
+						if exists, err := client.Exists(ctx, markerKey).Result(); err != nil || exists != 0 {
+							t.Fatalf("rejected marker exists = %d, %v; want 0, nil", exists, err)
+						}
+						if err := store.ReplaceWithMarker(ctx, guards, marker, deleteKeys...); err != nil {
+							t.Fatalf("ReplaceWithMarker() error = %v", err)
+						}
+						if !slices.Equal(deleteKeys, before) {
+							t.Fatal("ReplaceWithMarker changed the caller's delete keys")
+						}
+						if count > 0 {
+							if exists, err := client.Exists(ctx, cleanupKeys[:count]...).Result(); err != nil || exists != 0 {
+								t.Fatalf("old keys after marker = %d, %v; want 0, nil", exists, err)
+							}
+						}
+						for key, want := range map[string]string{markerKey: "empty", keepKey: "untouched", guards[0].Key: guards[0].Owner, guards[1].Key: guards[1].Owner} {
+							if value, err := client.Get(ctx, key).Result(); err != nil || value != want {
+								t.Fatalf("key %q = %q, %v; want %q, nil", key, value, err, want)
+							}
+						}
+						actualTTL, err := client.PTTL(ctx, markerKey).Result()
+						if err != nil || (ttl == 0 && actualTTL != -1) || (ttl > 0 && (actualTTL <= 0 || actualTTL > ttl)) {
+							t.Fatalf("marker TTL = %s, %v; requested %s", actualTTL, err, ttl)
+						}
+					})
+				}
+			}
+		})
 	}
 }
 
@@ -432,7 +488,7 @@ func TestRedisStoreApplyMutationDeleteFailureKeepsIndex(t *testing.T) {
 		t.Fatalf("Set() error = %v", err)
 	}
 	if err := store.addPrefixIndexKeys(ctx, indexKey, time.Hour, key); err != nil {
-		t.Fatalf("AddPrefixIndexKeys() error = %v", err)
+		t.Fatalf("seed historical prefix index error = %v", err)
 	}
 	client.AddHook(&redisFaultHook{pipelineMatch: func(cmds []redis.Cmder) bool {
 		return pipelineContainsKey(cmds, key) && pipelineContainsCommand(cmds, "unlink")
@@ -459,10 +515,14 @@ func TestRedisStorePrefixIndexShardsAndActualDeleteCount(t *testing.T) {
 	store := NewRedisStore(client)
 	indexKey := "tcm:pidx:sharded"
 	keys := []string{"sharded:1", "sharded:2", "sharded:3", "sharded:4"}
-	if err := store.addPrefixIndexKeys(ctx, indexKey, time.Hour, keys...); err != nil {
-		t.Fatalf("AddPrefixIndexKeys() error = %v", err)
+	guards := acquireTestLockGuard(t, store, indexKey)
+	if err := store.ApplyMutation(ctx, StoreMutation{
+		Guards:   guards,
+		AddIndex: []PrefixIndexMutation{{IndexKey: indexKey, TTL: time.Hour, Keys: keys}},
+	}); err != nil {
+		t.Fatalf("ApplyMutation(index) error = %v", err)
 	}
-	if err := commitTestPrefixIndex(t, store, indexKey, time.Hour); err != nil {
+	if err := store.commitPrefixIndex(ctx, indexKey, time.Hour, guards); err != nil {
 		t.Fatalf("commitPrefixIndex() error = %v", err)
 	}
 	tags := make(map[string]struct{})
@@ -476,7 +536,7 @@ func TestRedisStorePrefixIndexShardsAndActualDeleteCount(t *testing.T) {
 	if err := client.Set(ctx, keys[0], "exists", 0).Err(); err != nil {
 		t.Fatalf("Set(existing member) error = %v", err)
 	}
-	deleted, err := store.DeletePrefixIndexKeys(ctx, indexKey, 1, acquireTestLockGuard(t, store, "index-delete-1"))
+	deleted, err := store.DeletePrefixIndexKeys(ctx, indexKey, 1, guards)
 	if err != nil {
 		t.Fatalf("DeletePrefixIndexKeys() error = %v", err)
 	}
@@ -572,6 +632,7 @@ func TestRedisStoreFieldsEmptyRegistry(t *testing.T) {
 			t.Fatalf("HasFieldsEmpty(%s) = %v,%v, want true,nil", fieldsID, has, err)
 		}
 	}
+	// SetTime 驱动 Lua TIME，FastForward 驱动 key TTL，两者须同时前进。
 	server.SetTime(start.Add(2 * time.Second))
 	server.FastForward(2 * time.Second)
 	name, err := store.HasFieldsEmpty(ctx, registryKey, "name")
@@ -628,13 +689,14 @@ func TestRedisStorePrefixIndexEvictionInvalidatesTrust(t *testing.T) {
 	indexKey := "tcm:pidx:evict"
 	readyKey := "tcm:pidx:ready:evict"
 	oldKey := "evict:old"
+	guards := acquireTestLockGuard(t, storeA, indexKey)
 	if err := client.Set(ctx, oldKey, "old", 0).Err(); err != nil {
 		t.Fatalf("Set(old) error = %v", err)
 	}
 	if err := storeA.addPrefixIndexKeys(ctx, indexKey, time.Hour, oldKey); err != nil {
-		t.Fatalf("AddPrefixIndexKeys(old) error = %v", err)
+		t.Fatalf("seed historical prefix index error = %v", err)
 	}
-	if err := commitTestPrefixIndex(t, storeA, indexKey, time.Hour); err != nil {
+	if err := storeA.commitPrefixIndex(ctx, indexKey, time.Hour, guards); err != nil {
 		t.Fatalf("commitPrefixIndex() error = %v", err)
 	}
 	if err := client.Set(ctx, readyKey, "ready", time.Hour).Err(); err != nil {
@@ -645,7 +707,7 @@ func TestRedisStorePrefixIndexEvictionInvalidatesTrust(t *testing.T) {
 	if err := client.Unlink(ctx, shardKey).Err(); err != nil {
 		t.Fatalf("Unlink(shard) error = %v", err)
 	}
-	if _, err := storeA.DeletePrefixIndexKeys(ctx, indexKey, 1, acquireTestLockGuard(t, storeA, "index-delete-untrusted")); !stdErrors.Is(err, ErrPrefixIndexUntrusted) {
+	if _, err := storeA.DeletePrefixIndexKeys(ctx, indexKey, 1, guards); !stdErrors.Is(err, ErrPrefixIndexUntrusted) {
 		t.Fatalf("DeletePrefixIndexKeys() error = %v, want ErrPrefixIndexUntrusted", err)
 	}
 	if exists := client.Exists(ctx, oldKey).Val(); exists != 1 {
@@ -654,6 +716,7 @@ func TestRedisStorePrefixIndexEvictionInvalidatesTrust(t *testing.T) {
 
 	newKey := findPrefixIndexShardKey("evict:new:", shard)
 	if err := storeB.ApplyMutation(ctx, StoreMutation{
+		Guards:       guards,
 		WriteEntries: []Entry{{Key: newKey, Type: TypeString, Value: "new", TTL: time.Hour}},
 		AddIndex:     []PrefixIndexMutation{{IndexKey: indexKey, TTL: time.Hour, Keys: []string{newKey}}},
 	}); err != nil {
@@ -687,7 +750,7 @@ func TestRedisStorePrefixIndexEvictionDuringTraversal(t *testing.T) {
 			t.Fatalf("Set(business) error = %v", err)
 		}
 		if err := store.addPrefixIndexKeys(ctx, indexKey, time.Hour, businessKey); err != nil {
-			t.Fatalf("AddPrefixIndexKeys() error = %v", err)
+			t.Fatalf("seed historical prefix index error = %v", err)
 		}
 		if err := commitTestPrefixIndex(t, store, indexKey, time.Hour); err != nil {
 			t.Fatalf("commitPrefixIndex() error = %v", err)
@@ -730,7 +793,7 @@ func TestRedisStorePrefixIndexEvictionDuringTraversal(t *testing.T) {
 			t.Fatalf("Set(old) error = %v", err)
 		}
 		if err := store.addPrefixIndexKeys(ctx, indexKey, time.Hour, oldKey); err != nil {
-			t.Fatalf("AddPrefixIndexKeys(old) error = %v", err)
+			t.Fatalf("seed historical prefix index error = %v", err)
 		}
 		if err := commitTestPrefixIndex(t, store, indexKey, time.Hour); err != nil {
 			t.Fatalf("commitPrefixIndex() error = %v", err)
@@ -963,13 +1026,15 @@ func TestRedisStoreActiveBitmapEvictionInvalidatesManifest(t *testing.T) {
 	storeB := NewRedisStore(client)
 	indexKey := "tcm:pidx:active-evict"
 	oldKey := "active-evict:old"
+	guards := acquireTestLockGuard(t, storeA, indexKey)
 	if err := storeA.ApplyMutation(ctx, StoreMutation{
+		Guards:       guards,
 		WriteEntries: []Entry{{Key: oldKey, Type: TypeString, Value: "old"}},
 		AddIndex:     []PrefixIndexMutation{{IndexKey: indexKey, TTL: time.Hour, Keys: []string{oldKey}}},
 	}); err != nil {
 		t.Fatalf("ApplyMutation(old) error = %v", err)
 	}
-	if err := commitTestPrefixIndex(t, storeA, indexKey, time.Hour); err != nil {
+	if err := storeA.commitPrefixIndex(ctx, indexKey, time.Hour, guards); err != nil {
 		t.Fatalf("commitPrefixIndex() error = %v", err)
 	}
 	if err := client.Unlink(ctx, prefixIndexActiveKey(indexKey)).Err(); err != nil {
@@ -977,6 +1042,7 @@ func TestRedisStoreActiveBitmapEvictionInvalidatesManifest(t *testing.T) {
 	}
 	newKey := "active-evict:new"
 	if err := storeB.ApplyMutation(ctx, StoreMutation{
+		Guards:       guards,
 		WriteEntries: []Entry{{Key: newKey, Type: TypeString, Value: "new"}},
 		AddIndex:     []PrefixIndexMutation{{IndexKey: indexKey, TTL: time.Hour, Keys: []string{newKey}}},
 	}); err != nil {
@@ -999,19 +1065,29 @@ func TestRedisStorePrefixIndexSupersetKeepsSentinel(t *testing.T) {
 	store := NewRedisStore(client)
 	indexKey := "tcm:pidx:sentinel"
 	key := "sentinel:1"
-	if err := store.addPrefixIndexKeys(ctx, indexKey, time.Hour, key); err != nil {
-		t.Fatalf("AddPrefixIndexKeys() error = %v", err)
+	guards := acquireTestLockGuard(t, store, indexKey)
+	if err := store.ApplyMutation(ctx, StoreMutation{
+		Guards:   guards,
+		AddIndex: []PrefixIndexMutation{{IndexKey: indexKey, TTL: time.Hour, Keys: []string{key}}},
+	}); err != nil {
+		t.Fatalf("ApplyMutation(index) error = %v", err)
 	}
-	if err := commitTestPrefixIndex(t, store, indexKey, time.Hour); err != nil {
+	if err := store.commitPrefixIndex(ctx, indexKey, time.Hour, guards); err != nil {
 		t.Fatalf("commitPrefixIndex() error = %v", err)
 	}
 	shardKey := prefixIndexShardKey(indexKey, prefixIndexMemberShard(key))
 	if scoreErr := client.ZScore(ctx, shardKey, prefixIndexSentinel).Err(); scoreErr != nil {
 		t.Fatalf("sentinel missing after last member removal: %v", scoreErr)
 	}
-	deleted, err := store.DeletePrefixIndexKeys(ctx, indexKey, 1, acquireTestLockGuard(t, store, "index-delete-empty"))
+	deleted, err := store.DeletePrefixIndexKeys(ctx, indexKey, 1, guards)
 	if err != nil || deleted != 0 {
 		t.Fatalf("DeletePrefixIndexKeys() = %d,%v, want 0,nil", deleted, err)
+	}
+	// 在线删除只处理业务 key，索引成员和哨兵均须保留以维持并发登记的安全超集。
+	for _, member := range []string{prefixIndexSentinel, key} {
+		if err := client.ZScore(ctx, shardKey, member).Err(); err != nil {
+			t.Fatalf("index member %q missing after business delete: %v", member, err)
+		}
 	}
 }
 
@@ -1084,8 +1160,11 @@ func TestRedisStorePrefixIndexEmptyBitmapRevokesManifest(t *testing.T) {
 	if err := client.Set(ctx, prefixIndexActiveKey(indexKey), "", time.Hour).Err(); err != nil {
 		t.Fatalf("Set(empty active) error = %v", err)
 	}
-	if err := store.addPrefixIndexKeys(ctx, indexKey, time.Hour, "empty-bitmap:new"); err != nil {
-		t.Fatalf("addPrefixIndexKeys() error = %v", err)
+	if err := store.ApplyMutation(ctx, StoreMutation{
+		Guards:   acquireTestLockGuard(t, store, indexKey),
+		AddIndex: []PrefixIndexMutation{{IndexKey: indexKey, TTL: time.Hour, Keys: []string{"empty-bitmap:new"}}},
+	}); err != nil {
+		t.Fatalf("ApplyMutation(index) error = %v", err)
 	}
 	if exists := client.Exists(ctx, indexKey).Val(); exists != 0 {
 		t.Fatalf("manifest exists = %d, want 0", exists)
@@ -1190,8 +1269,15 @@ func TestRedisStoreRejectsUnsafePrefixArguments(t *testing.T) {
 	server := runStandaloneRedis(t)
 	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
 	store := NewRedisStore(client)
-	if err := store.addPrefixIndexKeys(ctx, "short:index", time.Nanosecond, "short:1"); err == nil {
-		t.Fatalf("AddPrefixIndexKeys(1ns) error = nil")
+	// 持有效锁走公开入口，避免缺少 guard 提前报错掩盖短 TTL 校验缺失。
+	if err := store.ApplyMutation(ctx, StoreMutation{
+		Guards:   acquireTestLockGuard(t, store, "short:index"),
+		AddIndex: []PrefixIndexMutation{{IndexKey: "short:index", TTL: time.Nanosecond, Keys: []string{"short:1"}}},
+	}); err == nil || !strings.Contains(err.Error(), "TTL不能小于1ms") {
+		t.Fatalf("ApplyMutation(index TTL=1ns) error = %v, want sub-millisecond TTL error", err)
+	}
+	if exists := client.Exists(ctx, "short:index", prefixIndexActiveKey("short:index"), prefixIndexShardKey("short:index", prefixIndexMemberShard("short:1"))).Val(); exists != 0 {
+		t.Fatalf("short TTL index keys exist = %d, want 0", exists)
 	}
 	if _, err := store.ReplacePrefix(ctx, PrefixReplaceMutation{
 		Guards:  acquireTestLockGuard(t, store, "missing-pattern:"),
@@ -1209,7 +1295,7 @@ func TestRedisStoreRejectsUnsafePrefixArguments(t *testing.T) {
 	}
 }
 
-// TestRedisStoreDeletePatternTopology 验证master/shard能力会遍历全部节点，未知Cluster wrapper显式失败。
+// TestRedisStoreDeletePatternTopology 验证多节点遍历，以及单节点装饰器误连 Cluster 时的失败策略。
 func TestRedisStoreDeletePatternTopology(t *testing.T) {
 	ctx := context.Background()
 	t.Run("master wrapper", func(t *testing.T) {
@@ -1223,7 +1309,11 @@ func TestRedisStoreDeletePatternTopology(t *testing.T) {
 				t.Fatalf("Set(master %d) error = %v", index, err)
 			}
 		}
-		wrapper := &testMasterScanner{UniversalClient: clients[0], masters: clients}
+		wrapper := &testMasterScanner{
+			UniversalClient: clients[0],
+			masters:         clients,
+			clusterOptions:  &redis.ClusterOptions{},
+		}
 		deleted, err := NewRedisStore(wrapper).deletePattern(ctx, RedisPrefixPattern("topology:master:"), 1)
 		if err != nil || deleted != 2 {
 			t.Fatalf("DeletePattern(master wrapper) = %d,%v, want 2,nil", deleted, err)
@@ -1252,7 +1342,7 @@ func TestRedisStoreDeletePatternTopology(t *testing.T) {
 		}
 	})
 
-	t.Run("unknown cluster wrapper", func(t *testing.T) {
+	t.Run("single wrapper connected to cluster", func(t *testing.T) {
 		server := runStandaloneRedis(t)
 		client := redis.NewClient(&redis.Options{Addr: server.Addr()})
 		wrapper := &testClusterInfoClient{UniversalClient: client}
@@ -1308,6 +1398,7 @@ func TestRedisStoreDeletePatternTopology(t *testing.T) {
 	})
 }
 
+// findPrefixIndexShardKey 在测试前缀内选出指定分片的成员，用于确定性构造淘汰与重建场景。
 func findPrefixIndexShardKey(prefix string, shard int) string {
 	for index := 0; ; index++ {
 		key := fmt.Sprintf("%s%d", prefix, index)
@@ -1317,6 +1408,7 @@ func findPrefixIndexShardKey(prefix string, shard int) string {
 	}
 }
 
+// redisFaultHook 只对首个匹配注入错误；Pipeline 可先执行指定数量的命令，模拟部分提交。
 type redisFaultHook struct {
 	processMatch            func(redis.Cmder) bool
 	pipelineMatch           func([]redis.Cmder) bool
@@ -1331,9 +1423,16 @@ type redisBeforeHook struct {
 	fired  atomic.Bool
 }
 
+// testMasterScanner 用独立单节点模拟多 master 枚举，路由配置仅供构造校验读取。
 type testMasterScanner struct {
 	redis.UniversalClient
-	masters []*redis.Client
+	masters        []*redis.Client
+	clusterOptions *redis.ClusterOptions // clusterOptions 模拟装饰器只读暴露的主节点路由配置
+}
+
+// Options 暴露测试装饰器的 Cluster 路由配置，保持与生产校验入口一致。
+func (s *testMasterScanner) Options() *redis.ClusterOptions {
+	return s.clusterOptions
 }
 
 func (s *testMasterScanner) ForEachMaster(ctx context.Context, visit func(context.Context, *redis.Client) error) error {
@@ -1345,11 +1444,21 @@ func (s *testMasterScanner) ForEachMaster(ctx context.Context, visit func(contex
 	return nil
 }
 
+// testClusterInfoClient 保留单节点 Options，并替换拓扑探测回复以核对缓存和失败策略。
 type testClusterInfoClient struct {
 	redis.UniversalClient
-	clusterInfoCalls atomic.Int64 // clusterInfoCalls 统计拓扑探测次数，验证结果缓存
-	clusterInfo      string       // clusterInfo 覆盖测试返回内容；空值表示标准Cluster响应
-	clusterInfoErr   error        // clusterInfoErr 模拟拓扑探测失败
+	clusterInfoCalls atomic.Int64 // 通过探测次数区分成功缓存和失败后重探
+	clusterInfo      string       // 空值生成标准 Cluster 响应，非空值替换整个探测结果
+	clusterInfoErr   error        // 非空时优先返回故障，不生成拓扑回复
+}
+
+// Options 透出底层单节点配置，通过构造校验后保留测试指定的 CLUSTER INFO 分支。
+func (c *testClusterInfoClient) Options() *redis.Options {
+	client, ok := c.UniversalClient.(*redis.Client)
+	if !ok {
+		return nil
+	}
+	return client.Options()
 }
 
 func (c *testClusterInfoClient) ClusterInfo(ctx context.Context) *redis.StringCmd {
@@ -1368,9 +1477,7 @@ func (c *testClusterInfoClient) ClusterInfo(ctx context.Context) *redis.StringCm
 }
 
 func (h *redisFaultHook) DialHook(next redis.DialHook) redis.DialHook {
-	return func(ctx context.Context, network string, addr string) (net.Conn, error) {
-		return next(ctx, network, addr)
-	}
+	return next
 }
 
 func (h *redisFaultHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
@@ -1386,6 +1493,7 @@ func (h *redisFaultHook) ProcessPipelineHook(next redis.ProcessPipelineHook) red
 	return func(ctx context.Context, cmds []redis.Cmder) error {
 		if h.pipelineMatch != nil && h.pipelineMatch(cmds) && h.fired.CompareAndSwap(false, true) {
 			if h.partialPipelineCommands > 0 {
+				// 先让部分命令真正生效，再返回故障以复现提交状态不完整的窗口。
 				end := min(h.partialPipelineCommands, len(cmds))
 				if err := next(ctx, cmds[:end]); err != nil {
 					return err
@@ -1434,6 +1542,7 @@ func pipelineContainsCommand(cmds []redis.Cmder, name string) bool {
 	return false
 }
 
+// pipelineContainsKey 只供固定测试输入定位命令；匹配任意参数文本，不推断 Redis 命令的 key 位置。
 func pipelineContainsKey(cmds []redis.Cmder, key string) bool {
 	for _, cmd := range cmds {
 		for _, argument := range cmd.Args()[1:] {
@@ -1500,9 +1609,8 @@ func TestRedisStoreCollectionReadLimitIsAtomic(t *testing.T) {
 	}
 
 	for _, test := range tests {
-		test := test
 		t.Run(test.name, func(t *testing.T) {
-			ctx := context.Background()
+			ctx := t.Context()
 			server := runStandaloneRedis(t)
 			client := redis.NewClient(&redis.Options{Addr: server.Addr()})
 			t.Cleanup(func() { _ = client.Close() })
@@ -1519,6 +1627,10 @@ func TestRedisStoreCollectionReadLimitIsAtomic(t *testing.T) {
 				}
 			}
 
+			resultKey := test.name + ":generation"
+			if err := client.Set(ctx, resultKey, "completed", time.Minute).Err(); err != nil {
+				t.Fatal(err)
+			}
 			// 受限读取只允许发送EVAL/EVALSHA；若退回cardinality+全读两条命令，hook会直接让测试失败。
 			forbidden := map[string]struct{}{
 				"hgetall": {}, "hlen": {}, "llen": {}, "lrange": {},
@@ -1542,14 +1654,37 @@ func TestRedisStoreCollectionReadLimitIsAtomic(t *testing.T) {
 				{key: test.name + ":missing", wantErr: ErrCacheMiss},
 			} {
 				value, err := store.Read(ctx, item.key, test.typ)
+				snapshot, handled, snapshotErr := store.readRefreshSnapshot(ctx, item.key, test.typ, nil, resultKey)
+				if !handled {
+					t.Fatalf("snapshot(%s) bypassed the limited collection path", item.key)
+				}
 				if item.wantErr != nil {
 					if !stdErrors.Is(err, item.wantErr) {
 						t.Fatalf("Read(%s) error = %v, want %v", item.key, err, item.wantErr)
+					}
+					if stdErrors.Is(item.wantErr, ErrCacheMiss) {
+						// 业务缺失不抹掉完成代际；快照通过 ValueReady 区分 miss，普通 Read 返回 ErrCacheMiss。
+						if snapshotErr != nil || snapshot.ValueReady || !snapshot.ResultReady || snapshot.Result != "completed" {
+							t.Fatalf("missing snapshot(%s) = %+v, %v", item.key, snapshot, snapshotErr)
+						}
+					} else if !stdErrors.Is(snapshotErr, item.wantErr) {
+						t.Fatalf("snapshot(%s) error = %v, want %v", item.key, snapshotErr, item.wantErr)
 					}
 					continue
 				}
 				if err != nil {
 					t.Fatalf("Read(%s) error = %v", item.key, err)
+				}
+				if snapshotErr != nil || !snapshot.ValueReady || !snapshot.ResultReady || snapshot.Result != "completed" {
+					t.Fatalf("snapshot(%s) = %+v, %v", item.key, snapshot, snapshotErr)
+				}
+				// Set 的返回顺序不构成契约，只比较成员；其它集合同时比较具体类型、值和顺序。
+				if test.typ == TypeSet {
+					slices.Sort(value.([]string))
+					slices.Sort(snapshot.Value.([]string))
+				}
+				if !reflect.DeepEqual(snapshot.Value, value) {
+					t.Fatalf("snapshot(%s) value = %#v, Read value = %#v", item.key, snapshot.Value, value)
 				}
 				var count int
 				switch typed := value.(type) {
