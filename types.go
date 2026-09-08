@@ -26,16 +26,16 @@ const (
 const (
 	// RebuildContextInheritCancel 表示重建上下文继承调用方取消信号。
 	RebuildContextInheritCancel RebuildContextPolicy = iota
-	// RebuildContextIgnoreCancel 表示重建上下文保留调用方上下文值，但忽略调用方取消信号。
+	// RebuildContextIgnoreCancel 保留上下文值，忽略调用方取消和期限；Loader 仍受自身超时限制。
 	RebuildContextIgnoreCancel
 )
 
 const (
-	// LookupStateHit 表示缓存命中且已成功写入目标对象。
+	// LookupStateHit 表示业务值完整命中，非 nil 目标已成功解码。
 	LookupStateHit LookupState = "hit"
 	// LookupStateMiss 表示缓存未命中，且当前没有空值占位。
 	LookupStateMiss LookupState = "miss"
-	// LookupStateEmpty 表示缓存已确认源数据为空，命中了空值占位。
+	// LookupStateEmpty 表示命中无源数据的空值占位；业务空集合占位返回 hit。
 	LookupStateEmpty LookupState = "empty"
 )
 
@@ -48,33 +48,34 @@ type RebuildContextPolicy int
 // LookupState 表示缓存读取状态。
 type LookupState string
 
-// Loader 表示缓存目标的数据加载函数，由业务项目自行适配数据库、RPC 或其它数据源。
+// Loader 从业务数据源返回快照；无数据返回空切片或 ErrNotFound，其它错误阻止写回。
+// 不同 key 可并发调用，具体数据源须响应 ctx 的取消和超时。
 type Loader func(ctx context.Context, params LoadParams) ([]Entry, error)
 
-// Target 描述一个可刷新、可展示、可复用的表数据缓存目标。
+// Target 描述注册时的缓存目标；Manager 持有归一化后的副本，修改原配置不会热更新。
 type Target struct {
-	Index            string        // Index 是缓存目标索引，通常等于 Redis key 第一个冒号前的前缀
+	Index            string        // Index 在 Manager 内唯一；为空时取逻辑 Key 的首段并去除两端花括号
 	Title            string        // Title 是缓存目标中文名称
 	Key              string        // Key 是不含 Manager keyPrefix 的逻辑 key 或前缀，前缀型目标以冒号结尾
-	KeyTitle         string        // KeyTitle 是不含 Manager keyPrefix 的展示模板
-	Type             CacheType     // Type 是 Redis 数据结构类型
+	KeyTitle         string        // KeyTitle 是不含 Manager keyPrefix 的展示模板，空值在管理列表中使用实际 Key
+	Type             CacheType     // Type 是 Redis 数据结构类型，注册时为空则使用 String
 	Remark           string        // Remark 是缓存用途说明
 	TTL              time.Duration // TTL 是业务缓存基础过期时间，0 表示不过期
-	Jitter           time.Duration // Jitter 是 TTL 最大抖动范围，用于降低缓存雪崩风险
-	EmptyTTL         time.Duration // EmptyTTL 是空值占位缓存过期时间，用于缓存穿透保护
-	LoaderTimeout    time.Duration // LoaderTimeout 是当前目标回源加载超时时间，0 表示使用管理器默认值
-	RefreshAll       bool          // RefreshAll 表示刷新全部缓存时是否包含该目标
+	Jitter           time.Duration // Jitter 是 TTL 的非负随机增量上限；0 沿用 Store 默认抖动，永久缓存不抖动
+	EmptyTTL         time.Duration // EmptyTTL 是空值占位有效期；0 沿用 Manager 默认值，生效值至少为 1ms
+	LoaderTimeout    time.Duration // LoaderTimeout 覆盖排队等槽和 Loader 执行，0 使用 Manager 默认超时
+	RefreshAll       bool          // RefreshAll 控制 RefreshAll 是否包含此目标，不限制显式按 key 刷新
 	AllowEmptyMarker bool          // AllowEmptyMarker 表示加载空数据时是否写入空值占位
-	Loader           Loader        // Loader 是缓存回源加载器
+	Loader           Loader        // Loader 为 nil 时可只读或单次覆盖；实际刷新时必须提供回源函数
 }
 
-// LoadParams 表示缓存目标加载时的上下文参数。
+// LoadParams 是 Loader 收到的归一化参数；Key 与 Target.Key 均已包含 Manager 命名空间。
 type LoadParams struct {
 	Target   Target   // Target 是当前命中的缓存目标配置
 	Key      string   // Key 是本次请求刷新或读取的 Redis key
 	Index    string   // Index 是缓存目标索引
-	KeyParts []string // KeyParts 是去掉目标前缀后的 key 片段
-	Fields   []string // Fields 是 Hash 等二级索引字段，用于局部刷新
+	KeyParts []string // KeyParts 按冒号拆分前缀后的内容并保留空段；固定 key 或前缀根为非 nil 空切片
+	Fields   []string // Fields 是排序去重后的 Hash 字段；为空表示读取或刷新整个 key
 }
 
 // LookupResult 表示一次缓存读取或“读取后按需刷新”的结果。
@@ -83,42 +84,42 @@ type LookupResult struct {
 	Refreshed bool        `json:"refreshed"` // Refreshed 表示本次 miss 是否参与了刷新流程，包括执行、等待或复用同一轮结果
 }
 
-// LoadThroughOptions 表示单次读穿缓存调用的可选参数。
+// LoadThroughOptions 仅覆盖本次读穿；除 Fields 外的显式覆盖项会隔离刷新合并，避免共享不同加载语义。
 type LoadThroughOptions struct {
-	Fields           []string              // Fields 是本次读穿时透传给 Loader 的字段列表，适用于 Hash 等局部刷新场景
+	Fields           []string              // Fields 仅支持单个 Hash key，前缀根不支持；去空白、排序、去重后传给 Loader，空值表示整 key
 	Loader           Loader                // Loader 是本次调用临时覆盖的回源加载器，nil 表示继续使用 Target.Loader
-	LoaderTimeout    time.Duration         // LoaderTimeout 是本次读穿回源超时时间，优先级高于 Target.LoaderTimeout
+	LoaderTimeout    time.Duration         // LoaderTimeout 大于 0 时覆盖目标超时；0 依次使用 Target 和 Manager 配置
 	AllowEmptyMarker *bool                 // AllowEmptyMarker 控制本次 miss 回源是否允许写入空值占位，nil 表示沿用目标配置
-	ContextPolicy    *RebuildContextPolicy // ContextPolicy 控制本次读穿是否忽略调用方取消信号，nil 表示沿用管理器配置
+	ContextPolicy    *RebuildContextPolicy // ContextPolicy 只控制刷新与回读的取消策略，初读仍用原 ctx；nil 沿用管理器配置
 }
 
-// LoadThroughItem 表示一条批量读穿请求。
+// LoadThroughItem 表示一条批量读穿请求；并发批次中各项应使用独立 Dest，避免同时写入同一对象。
 type LoadThroughItem struct {
 	Key     string             // Key 是本次批量读穿的目标缓存 key
-	Dest    any                // Dest 是当前 key 的反序列化目标对象
+	Dest    any                // Dest 为非 nil 指针时接收命中数据；nil 只取状态，miss/empty 不清空原对象
 	Options LoadThroughOptions // Options 是当前 key 的读穿可选参数
 }
 
 // LoadThroughBatchOptions 表示一批读穿请求的批次级配置。
 type LoadThroughBatchOptions struct {
 	Concurrency    int                // Concurrency 是本批次读穿的并发度，0 表示沿用 Manager 默认配置，有效范围为0到256
-	DefaultOptions LoadThroughOptions // DefaultOptions 是本批次所有条目的默认读穿参数，条目级 Options 优先级更高
+	DefaultOptions LoadThroughOptions // DefaultOptions 按字段补齐条目选项；非零值或非 nil 指针覆盖默认值
 }
 
 // ReadPageOptions 表示集合类型分页读取配置。
 type ReadPageOptions struct {
-	Fields []string // Fields 是 Hash 指定字段读取列表；非空时优先使用 HMGET
-	Start  int64    // Start 是 List/ZSet 范围读取的起始下标
-	Stop   int64    // Stop 是 List/ZSet 范围读取的结束下标；为 0 时按 Count 或 Store 默认页大小自动计算
+	Fields []string // Fields 在 Hash 读取中非空时使用 HMGET，忽略游标与 Match；返回 map 不含缺失字段
+	Start  int64    // Start 是 List/ZSet 从 0 开始的下标，不支持 Redis 的负数倒序索引
+	Stop   int64    // Stop 包含结束位置；0 按 Count 计算，读取首项需设置 Count=1
 	Cursor uint64   // Cursor 是 Hash/Set 游标扫描的起始游标
-	Match  string   // Match 是 Hash/Set 游标扫描的匹配表达式
-	Count  int64    // Count 是本页建议读取数量；小于等于 0 时使用 Store 默认 SCAN count
+	Match  string   // Match 是 Hash/Set 的 Redis glob 表达式；空值不筛选，不是字面前缀
+	Count  int64    // Count 是 Hash/Set 扫描提示或 List/ZSet 默认范围长度；非正值取默认值，超出单页上限报错
 }
 
 // ReadPageResult 表示集合类型分页读取结果。
 type ReadPageResult struct {
 	Value  any    // Value 是当前页 Redis 原始值，类型与 Read 返回值保持一致
-	Cursor uint64 // Cursor 是 Hash/Set 下一页游标；0 表示遍历完成
+	Cursor uint64 // Cursor 是 Hash/Set 下一页游标；非 0 时即使当前页为空也需继续扫描
 }
 
 // LoadThroughBatchResult 表示单条批量读穿请求的执行结果。
@@ -184,13 +185,14 @@ func (s RefreshBatchSummary) HasError() bool {
 	return s.Failed > 0
 }
 
-// SummarizeLoadThroughBatchResults 汇总批量读穿结果，便于任务调度和批处理统一判断。
+// SummarizeLoadThroughBatchResults 按输入顺序汇总，失败 key 保留重复项。
 func SummarizeLoadThroughBatchResults(results []LoadThroughBatchResult) LoadThroughBatchSummary {
 	summary := LoadThroughBatchSummary{
 		Total:      len(results),
-		FailedKeys: make([]string, 0),
+		FailedKeys: make([]string, 0), // 空批次仍输出 JSON 数组。
 	}
 	for _, result := range results {
+		// 失败项可能携带中间状态，不能计入命中或已刷新数量。
 		if result.Error != nil {
 			summary.Failed++
 			summary.FailedKeys = append(summary.FailedKeys, result.Key)
@@ -212,7 +214,7 @@ func SummarizeLoadThroughBatchResults(results []LoadThroughBatchResult) LoadThro
 	return summary
 }
 
-// SummarizeRefreshBatchResults 汇总批量刷新结果，便于管理页和预热任务统一判断。
+// SummarizeRefreshBatchResults 仅按 Error 判定成功，失败 key 保留输入顺序及重复项。
 func SummarizeRefreshBatchResults(results []RefreshBatchResult) RefreshBatchSummary {
 	summary := RefreshBatchSummary{
 		Total:      len(results),
@@ -229,20 +231,20 @@ func SummarizeRefreshBatchResults(results []RefreshBatchResult) RefreshBatchSumm
 	return summary
 }
 
-// Entry 表示一次写入 Redis 的标准缓存数据。
+// Entry 表示一次 Redis 写入；通过 Manager 回源时，零值 Type、TTL 和 Jitter 先继承 Target 配置。
 type Entry struct {
 	Key       string        // Key 是最终写入的 Redis key
 	Type      CacheType     // Type 是最终写入的 Redis 数据结构类型
-	Value     any           // Value 是写入值，类型由 Type 决定
-	TTL       time.Duration // TTL 是当前 key 的基础过期时间
-	Jitter    time.Duration // Jitter 是当前 key 的过期时间抖动范围
-	Overwrite *bool         // Overwrite 控制是否覆盖旧值；nil 默认覆盖，String/List 不支持 false
+	Value     any           // Value 按 Type 接收标量、字符串 key 的 map、切片或 ZMember 集合
+	TTL       time.Duration // TTL 直接交给 Store 时 0 表示持久化；经 Manager 时 0 继承 Target.TTL
+	Jitter    time.Duration // Jitter 为非负 TTL 增量；继承后仍为 0 时使用 Store 默认比例
+	Overwrite *bool         // Overwrite 的 nil/true 表示替换；false 仅允许 Hash/Set/ZSet，且仍更新整个 key 的 TTL
 }
 
 // ZMember 表示 Redis ZSet 成员与分数。
 type ZMember struct {
-	Member any     // Member 是有序集合成员
-	Score  float64 // Score 是有序集合分数
+	Member any     // Member 经 Store 编码为 Redis 成员，同值成员只保留一次
+	Score  float64 // Score 决定升序位置，不允许 NaN 或无穷值
 }
 
 // Bool 返回布尔指针，便于 Entry.Overwrite 显式设置 false。
@@ -265,7 +267,7 @@ type Item struct {
 	Remark   string `json:"remark"`   // Remark 是缓存说明
 }
 
-// item 把缓存目标转换成缓存管理页展示项。
+// item 为管理列表生成配置副本，不暴露 Loader 和运行参数。
 func (t Target) item() Item {
 	keyTitle := t.KeyTitle
 	if keyTitle == "" {

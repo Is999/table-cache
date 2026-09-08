@@ -1,4 +1,7 @@
--- 原子校验锁 owner，并提交至多一个写入条目及同槽旧 key 删除。
+-- KEYS=[g个锁 key, 可选业务key, 仅覆盖集合时的临时key, 待删key...]，Go端校验Cluster同槽。
+-- ARGV=[g, g个owner, has_write, 类型, TTL毫秒, overwrite, 值参数数, 值...]；无写入仍须传完整头部。
+-- Hash值为[field,value...]，ZSet为[score,member...]；TTL=0表示持久化，g必须大于0。
+-- 成功返回待删列表的实际删除数，不含覆盖旧值；失锁或参数非法返回Redis error。
 
 local guard_count = tonumber(ARGV[1]) or 0
 if guard_count <= 0 or #KEYS < guard_count then
@@ -25,6 +28,7 @@ if has_write ~= 0 and has_write ~= 1 then
 	return redis.error_reply("invalid guarded write flag")
 end
 if has_write == 1 then
+	-- Lua 出错不会回滚已执行命令，全部参数必须在首个写删动作前校验。
 	if ttl == nil or ttl < 0 or value_count < 0 or #ARGV ~= values_start + value_count - 1 then
 		return redis.error_reply("invalid guarded write arguments")
 	end
@@ -66,24 +70,12 @@ elseif #ARGV ~= offset + 4 then
 	return redis.error_reply("invalid guarded delete arguments")
 end
 
+-- 每批写后立即应用 TTL，保证后续批失败时已写部分仍受本次过期策略约束。
 local function apply_ttl(key)
 	if ttl > 0 then
 		redis.call("pexpire", key, ttl)
 	else
 		redis.call("persist", key)
-	end
-end
-
-local function flush(command, key, values, temporary)
-	if #values > 0 then
-		redis.call(command, key, unpack(values))
-		if temporary then
-			-- 后续批次运行时错误时，临时 key 也会在短窗口内自动回收。
-			redis.call("pexpire", key, 60000)
-		else
-			-- 增量写每批立即应用 TTL，避免后续批失败留下永久或旧 TTL 的部分数据。
-			apply_ttl(key)
-		end
 	end
 end
 
@@ -98,33 +90,30 @@ if has_write == 1 then
 	else
 		local destination = target
 		if overwrite == 1 then
+			-- 先构建临时集合，后续批次失败时仍保留旧目标。
 			destination = KEYS[temporary_index]
 			redis.call("unlink", destination)
 		end
 		local command = "zadd"
-		local step = 1
 		if kind == "hash" then
 			command = "hset"
-			step = 2
 		elseif kind == "list" then
 			command = "rpush"
 		elseif kind == "set" then
 			command = "sadd"
-		else
-			step = 2
 		end
-		local batch = {}
-		for index = values_start, values_start + value_count - 1, step do
-			batch[#batch + 1] = ARGV[index]
-			if step == 2 then
-				batch[#batch + 1] = ARGV[index + 1]
-			end
-			if #batch >= 256 then
-				flush(command, destination, batch, overwrite == 1)
-				batch = {}
+		-- 直接展开有界参数窗口；偶数批长保持 Hash/ZSet 参数配对，也限制 Lua 调用栈大小。
+		local values_end = values_start + value_count - 1
+		for first = values_start, values_end, 256 do
+			local last = math.min(first + 255, values_end)
+			redis.call(command, destination, unpack(ARGV, first, last))
+			if overwrite == 1 then
+				-- 后续批次失败时，临时 key 也会在短窗口内自动回收。
+				redis.call("pexpire", destination, 60000)
+			else
+				apply_ttl(destination)
 			end
 		end
-		flush(command, destination, batch, overwrite == 1)
 		if overwrite == 1 then
 			if value_count == 0 then
 				redis.call("unlink", target)
@@ -132,6 +121,7 @@ if has_write == 1 then
 				if redis.call("exists", destination) ~= 1 then
 					return redis.error_reply("temporary collection missing")
 				end
+				-- 先异步释放旧集合，避免 RENAME 同步回收大值。
 				redis.call("unlink", target)
 				redis.call("rename", destination, target)
 				apply_ttl(target)
@@ -143,15 +133,9 @@ if has_write == 1 then
 end
 
 local deleted = 0
-local batch = {}
-for index = delete_start, #KEYS do
-	batch[#batch + 1] = KEYS[index]
-	if #batch >= 256 then
-		deleted = deleted + redis.call("unlink", unpack(batch))
-		batch = {}
-	end
-end
-if #batch > 0 then
-	deleted = deleted + redis.call("unlink", unpack(batch))
+-- 写入成功后才清理旧 key；后批失败不回滚已删除的批次。
+for first = delete_start, #KEYS, 256 do
+	local last = math.min(first + 255, #KEYS)
+	deleted = deleted + redis.call("unlink", unpack(KEYS, first, last))
 end
 return deleted

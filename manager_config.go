@@ -58,6 +58,7 @@ func (m *Manager) validateConfig() error {
 		if m.waitTimes > maxWaitAttempts {
 			return errors.Wrapf(ErrInvalidConfig, "显式等待次数不能超过%d: %d", maxWaitAttempts, m.waitTimes)
 		}
+		// 先除后比较，避免 step × times 溢出后绕过等待时长上限。
 		if m.waitStep > maxOperationTimeout/time.Duration(m.waitTimes) {
 			return errors.Wrapf(ErrInvalidConfig, "显式等待总时长不能超过%s", maxOperationTimeout)
 		}
@@ -141,6 +142,7 @@ func (m *Manager) validateLoadThroughOptions(target Target, options LoadThroughO
 	if timeout == 0 {
 		timeout = m.loaderTTL
 	}
+	// 前缀代际必须覆盖 Loader 运行和提交窗口；单次覆盖项不能放宽注册时的安全约束。
 	if m.allowsPrefixMutation(target) && timeout > m.prefixEpochTTL/2 {
 		return errors.Wrapf(ErrInvalidConfig, "单次Loader超时[%s]超过前缀代际安全窗口[%s]", timeout, m.prefixEpochTTL/2)
 	}
@@ -177,7 +179,7 @@ func validRebuildContextPolicy(policy RebuildContextPolicy) bool {
 	return policy == RebuildContextInheritCancel || policy == RebuildContextIgnoreCancel
 }
 
-// normalizeTarget 校验并归一化缓存目标配置。
+// normalizeTarget 补齐目标默认值；在添加 Manager 命名空间前从逻辑 key 推导 Index。
 func normalizeTarget(target Target, emptyTTL time.Duration) (Target, error) {
 	target.Index = strings.TrimSpace(target.Index)
 	target.Title = strings.TrimSpace(target.Title)
@@ -185,7 +187,9 @@ func normalizeTarget(target Target, emptyTTL time.Duration) (Target, error) {
 	target.KeyTitle = strings.TrimSpace(target.KeyTitle)
 	target.Remark = strings.TrimSpace(target.Remark)
 	if target.Index == "" {
-		target.Index = strings.Trim(strings.Split(target.Key, ":")[0], "{}")
+		// Index 只取逻辑 key 首段，无需拆分其余内容。
+		index, _, _ := strings.Cut(target.Key, ":")
+		target.Index = strings.Trim(index, "{}")
 	}
 	if target.Index == "" || target.Key == "" {
 		return Target{}, errors.Errorf("tablecache目标配置缺少index或key")

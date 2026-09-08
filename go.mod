@@ -2,7 +2,7 @@ module github.com/Is999/table-cache
 
 go 1.26
 
-toolchain go1.26.5
+toolchain go1.26.8
 
 require (
 	github.com/Is999/go-utils v1.26.27

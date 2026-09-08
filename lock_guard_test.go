@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// acquireTestLockGuard 获取测试专用锁，并在用例结束时安全释放。
+// acquireTestLockGuard 使用真实 owner 校验，为测试变更提供有效 guard。
 func acquireTestLockGuard(t testing.TB, store Store, scope string) []LockGuard {
 	t.Helper()
 	key := tablecacheMetaKey("test:lock", scope)
@@ -16,6 +16,7 @@ func acquireTestLockGuard(t testing.TB, store Store, scope string) []LockGuard {
 		t.Fatalf("AcquireRefreshLock(%s) = %v,%v", key, locked, err)
 	}
 	t.Cleanup(func() {
+		// 测试 context 此时可能已取消，释放锁使用独立 context。
 		_, _ = store.ReleaseLock(context.Background(), key, owner)
 	})
 	return []LockGuard{{Key: key, Owner: owner}}
