@@ -1,7 +1,12 @@
+-- KEYS=[g个锁 key, marker key, 待删key...]；ARGV=[g, g个owner, marker值, TTL毫秒]，g必须大于0。
+-- 成功返回旧key实际删除数；TTL=0表示持久化；marker不得同时在待删列表中。
+-- 参数或Redis错误向Go返回，已成功的命令不会自动回滚。
+
 local guard_count = tonumber(ARGV[1]) or 0
 if guard_count <= 0 or #KEYS <= guard_count then
 	return redis.error_reply("invalid lock guards")
 end
+-- 必须仍持有全部锁，才能发布 marker 或删除旧值。
 for index = 1, guard_count do
 	if ARGV[1 + index] == "" or redis.call("get", KEYS[index]) ~= ARGV[1 + index] then
 		return redis.error_reply("tablecache lock lost")
@@ -30,15 +35,8 @@ else
 end
 
 local deleted = 0
-local batch = {}
-for i = marker_index + 1, #KEYS do
-	batch[#batch + 1] = KEYS[i]
-	if #batch >= 256 then
-		deleted = deleted + redis.call("unlink", unpack(batch))
-		batch = {}
-	end
-end
-if #batch > 0 then
-	deleted = deleted + redis.call("unlink", unpack(batch))
+-- 跳过锁和 marker，直接展开最多 256 个待删 key；空列表不发送 UNLINK。
+for first = marker_index + 1, #KEYS, 256 do
+	deleted = deleted + redis.call("unlink", unpack(KEYS, first, math.min(first + 255, #KEYS)))
 end
 return deleted

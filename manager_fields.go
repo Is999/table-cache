@@ -6,37 +6,18 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"reflect"
-	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/Is999/go-utils/errors"
 )
 
-// normalizeFields 清理、排序并去重 Hash 局部读取字段。
+// normalizeFields 与 Store 字段读取共用清理规则；先复制再排序，无有效字段时按整 key 处理。
 func normalizeFields(fields []string) []string {
-	clean := make([]string, 0, len(fields))
-	for _, field := range fields {
-		field = strings.TrimSpace(field)
-		if field != "" {
-			clean = append(clean, field)
-		}
-	}
-	if len(clean) == 0 {
-		return nil
-	}
-	sort.Strings(clean)
-	write := 0
-	for read := 0; read < len(clean); read++ {
-		if read == 0 || clean[read] != clean[read-1] {
-			clean[write] = clean[read]
-			write++
-		}
-	}
-	return clean[:write]
+	return uniqueSortedKeys(cleanRedisKeys(fields))
 }
 
-// fieldsID 返回字段集合的稳定签名；长度前缀消除逗号等字段内容导致的拼接歧义。
+// fieldsID 接收已归一化的字段集合，以字节长度前缀避免字段内容造成签名歧义。
 func fieldsID(fields []string) string {
 	capacity := len(fields)
 	for _, field := range fields {
@@ -51,7 +32,7 @@ func fieldsID(fields []string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// refreshReadyName 返回刷新完成标识；fields 使用无歧义签名隔离不同字段集合。
+// refreshReadyName 构造本地 flight 的 key 和字段范围，长度前缀防止业务 key 与作用域分隔符混淆。
 func (m *Manager) refreshReadyName(key string, fields []string) string {
 	key = strings.TrimSpace(key)
 	if key == "" {
@@ -63,7 +44,7 @@ func (m *Manager) refreshReadyName(key string, fields []string) string {
 	return "key:" + strconv.Itoa(len(key)) + ":" + key + "|scope:fields:" + fieldsID(fields)
 }
 
-// refreshRequestName 为带单次覆盖项的调用追加隔离标识。
+// refreshRequestName 按刷新来源隔离 flight，避免复用不同的空值语义。
 func (m *Manager) refreshRequestName(key string, fields []string, options refreshOptions) string {
 	name := m.refreshReadyName(key, fields)
 	if options.missTriggered {
@@ -76,19 +57,21 @@ func (m *Manager) refreshRequestName(key string, fields []string, options refres
 	if options.flightToken == "" {
 		return name
 	}
+	// 单次覆盖项可能改变加载语义，必须独立于同 key 的其它请求。
 	return name + "|request=" + options.flightToken
 }
 
-// hasLoadThroughOverride 判断本次调用是否覆盖了注册目标的刷新语义。
+// hasLoadThroughOverride 将显式覆盖的刷新独立执行；Fields 已用集合签名隔离，无需另加请求标识。
 func hasLoadThroughOverride(options LoadThroughOptions) bool {
 	return options.Loader != nil || options.LoaderTimeout != 0 || options.AllowEmptyMarker != nil || options.ContextPolicy != nil
 }
 
-// validateFieldsRequest 校验 Hash 局部刷新能否由当前 key、目标和 Store 安全表达。
+// validateFieldsRequest 在回源前确认 Store 能完成字段读取和空结果清理。
 func (m *Manager) validateFieldsRequest(target Target, key string, fields []string) error {
 	if len(fields) == 0 {
 		return nil
 	}
+	// fields 不能把前缀全量刷新降为单 Hash 操作。
 	if strings.HasSuffix(target.Key, ":") && key == target.Key {
 		return errors.Wrapf(ErrPartialHashUnsupported, "缓存目标[%s]的前缀全量入口不支持fields", target.Index)
 	}
@@ -101,6 +84,7 @@ func (m *Manager) validateFieldsRequest(target Target, key string, fields []stri
 	if _, ok := m.store.(HashFieldsStore); !ok {
 		return errors.Wrapf(ErrPartialHashUnsupported, "缓存目标[%s]的Store不支持安全删除Hash字段", target.Index)
 	}
+	// 关闭负缓存时只需安全删除字段，不强制自定义 Store 实现 registry。
 	if target.AllowEmptyMarker {
 		if _, ok := m.store.(FieldsEmptyStore); !ok {
 			return errors.Wrapf(ErrPartialHashUnsupported, "缓存目标[%s]的Store不支持fields空值registry", target.Index)
@@ -132,7 +116,7 @@ func (m *Manager) readLookupValue(ctx context.Context, target Target, params Loa
 	return values, nil
 }
 
-// normalizePartialHashEntry 校验局部刷新只写请求 key 和字段，并强制使用增量写。
+// normalizePartialHashEntry 要求完整返回且仅返回请求字段。
 func normalizePartialHashEntry(key string, fields []string, entry Entry) (Entry, error) {
 	if entry.Key != key || entry.Type != TypeHash {
 		return Entry{}, errors.Wrapf(ErrPartialHashUnsupported, "fields刷新只能写当前Hash key[%s]", key)
@@ -148,28 +132,28 @@ func normalizePartialHashEntry(key string, fields []string, entry Entry) (Entry,
 	for _, field := range fields {
 		want[field] = struct{}{}
 	}
-	seen := make(map[string]struct{}, value.Len())
 	iterator := value.MapRange()
 	for iterator.Next() {
 		field := iterator.Key().String()
 		if _, ok := want[field]; !ok {
 			return Entry{}, errors.Wrapf(ErrPartialHashUnsupported, "fields刷新key[%s]返回了未请求字段[%s]", key, field)
 		}
-		seen[field] = struct{}{}
 	}
-	if len(seen) != len(want) {
+	// 字符串 map 的字段天然唯一；确认没有越界字段后，数量相等即可证明请求字段齐全。
+	if value.Len() != len(want) {
 		return Entry{}, errors.Wrapf(ErrPartialHashUnsupported, "fields刷新key[%s]未返回全部请求字段", key)
 	}
+	// 只替换本次字段，保留同一 Hash 中未请求的业务值。
 	entry.Overwrite = Bool(false)
 	return entry, nil
 }
 
-// fieldsEmptyKey 返回一个业务 Hash 的字段空值registry key。
+// fieldsEmptyKey 为一个业务 Hash 共用字段负缓存 registry，各字段集合由签名区分。
 func (m *Manager) fieldsEmptyKey(key string) string {
 	return tablecacheMetaKey("empty_fields", key)
 }
 
-// hasFieldsEmptyMarker 判断当前字段集合是否已有空值占位。
+// hasFieldsEmptyMarker 仅匹配完整字段集合的占位，整 key 请求或关闭负缓存时返回 false。
 func (m *Manager) hasFieldsEmptyMarker(ctx context.Context, target Target, key string, fields []string) (bool, error) {
 	if len(fields) == 0 || !target.AllowEmptyMarker {
 		return false, nil
@@ -188,6 +172,7 @@ func (m *Manager) writeFieldsEmptyMarker(ctx context.Context, target Target, key
 		return errors.Tag(ErrPartialHashUnsupported)
 	}
 	registryKey := m.fieldsEmptyKey(key)
+	// 先登记索引，后续占位提交失败只留下可清理的冗余成员。
 	if indexMutation, ok := m.prefixIndexMutation(target, []string{registryKey}, m.prefixKeyIndexTTL); ok {
 		if err := m.applyStoreMutation(ctx, StoreMutation{Guards: guards, AddIndex: []PrefixIndexMutation{indexMutation}}); err != nil {
 			return errors.Tag(err)

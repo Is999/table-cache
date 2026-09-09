@@ -2,9 +2,8 @@ package tablecache
 
 import (
 	"context"
-	"sort"
+	"slices"
 	"strings"
-	"sync/atomic"
 
 	"github.com/Is999/go-utils/errors"
 	"github.com/redis/go-redis/v9"
@@ -20,7 +19,7 @@ const (
 // guardedMutationScript 在同一 Lua 边界内校验锁 owner 并执行真实写删。
 var guardedMutationScript = redis.NewScript(guardedMutationLua)
 
-// cleanLockGuards 清理并校验锁 guard，避免重复 key 携带冲突 owner。
+// cleanLockGuards 在不修改输入的前提下，拒绝同一锁 key 携带不同 owner。
 func cleanLockGuards(guards []LockGuard) ([]LockGuard, error) {
 	if len(guards) == 0 {
 		return nil, nil
@@ -31,6 +30,7 @@ func cleanLockGuards(guards []LockGuard) ([]LockGuard, error) {
 		if key == "" || owner == "" {
 			return nil, errors.Errorf("缓存提交锁guard不能为空")
 		}
+		// 已规范的单锁无需复制，后续提交只读取该切片。
 		if key == guards[0].Key && owner == guards[0].Owner {
 			return guards, nil
 		}
@@ -45,8 +45,9 @@ func cleanLockGuards(guards []LockGuard) ([]LockGuard, error) {
 		}
 		result[index] = LockGuard{Key: key, Owner: owner}
 	}
-	sort.Slice(result, func(left, right int) bool {
-		return result[left].Key < result[right].Key
+	// 同 key 相邻后才能去重并识别冲突 owner。
+	slices.SortFunc(result, func(left, right LockGuard) int {
+		return strings.Compare(left.Key, right.Key)
 	})
 	write := 0
 	for _, guard := range result {
@@ -62,14 +63,11 @@ func cleanLockGuards(guards []LockGuard) ([]LockGuard, error) {
 	return result[:write], nil
 }
 
-// rejectGuardKeyOverlap 拒绝业务、索引或元信息 key 覆盖本次提交的锁 key。
+// rejectGuardKeyOverlap 拒绝数据变更覆盖本次提交锁。
 func rejectGuardKeyOverlap(guards []LockGuard, keys ...string) error {
 	for _, key := range keys {
-		key = strings.TrimSpace(key)
-		if key == "" {
-			continue
-		}
 		for _, guard := range guards {
+			// 枚举出的尾空白别名是另一物理 key，不能裁剪后误判成锁。
 			if key == guard.Key {
 				return errors.Errorf("缓存变更key不能与锁guard重叠")
 			}
@@ -78,8 +76,9 @@ func rejectGuardKeyOverlap(guards []LockGuard, keys ...string) error {
 	return nil
 }
 
-// guardedMutationArgs 构造 Lua 使用的 guard、写入和值参数。
+// guardedMutationArgs 接收已清理的 guard 和已编码条目；KEYS 先放锁，ARGV 以锁数量和 owner 开头。
 func guardedMutationArgs(guards []LockGuard, entry *preparedEntry) ([]string, []any) {
+	// 计数单位是 Lua 标量参数，Hash/ZSet 每个字段或成员占两个参数。
 	valueCount := 0
 	keyCount := len(guards)
 	if entry != nil {
@@ -121,11 +120,12 @@ func guardedMutationArgs(guards []LockGuard, entry *preparedEntry) ([]string, []
 	case TypeString:
 		args = append(args, entry.stringValue)
 	case TypeHash:
+		// 固定字段顺序，使增量脚本部分失败时已执行的字段顺序可预测。
 		fields := make([]string, 0, len(entry.mapValues))
 		for field := range entry.mapValues {
 			fields = append(fields, field)
 		}
-		sort.Strings(fields)
+		slices.Sort(fields)
 		for _, field := range fields {
 			args = append(args, field, entry.mapValues[field])
 		}
@@ -139,7 +139,7 @@ func guardedMutationArgs(guards []LockGuard, entry *preparedEntry) ([]string, []
 	return keys, args
 }
 
-// runGuardedMutation 原子提交至多一个写入条目和一批同槽删除 key。
+// runGuardedMutation 在同一 Lua 中校验 owner 并提交至多一写、多删；返回确认删除数。
 func (s *RedisStore) runGuardedMutation(ctx context.Context, client redis.UniversalClient, guards []LockGuard, entry *preparedEntry, deleteKeys []string) (int64, error) {
 	keys, args, err := s.prepareGuardedMutation(guards, entry, deleteKeys)
 	if err != nil {
@@ -152,7 +152,7 @@ func (s *RedisStore) runGuardedMutation(ctx context.Context, client redis.Univer
 	return result, nil
 }
 
-// prepareGuardedMutation 完成 guarded Lua 的参数清理与同槽校验。
+// prepareGuardedMutation 在发出 Redis 命令前拒绝无效提交参数。
 func (s *RedisStore) prepareGuardedMutation(guards []LockGuard, entry *preparedEntry, deleteKeys []string) ([]string, []any, error) {
 	guards, err := cleanLockGuards(guards)
 	if err != nil {
@@ -161,7 +161,8 @@ func (s *RedisStore) prepareGuardedMutation(guards []LockGuard, entry *preparedE
 	if len(guards) == 0 {
 		return nil, nil, errors.Errorf("缓存提交缺少锁guard")
 	}
-	deleteKeys = uniqueSortedKeys(cleanRedisKeys(deleteKeys))
+	// 公开 DeleteKeys 已在 ApplyMutation 清理；SCAN/ZSCAN 给出的物理 key 再 trim 会误删其无空白别名。
+	deleteKeys = uniqueSortedKeys(slices.Clone(deleteKeys))
 	keys, args := guardedMutationArgs(guards, entry)
 	keys = append(keys, deleteKeys...)
 	if err := rejectGuardKeyOverlap(guards, keys[len(guards):]...); err != nil {
@@ -175,13 +176,12 @@ func (s *RedisStore) prepareGuardedMutation(guards []LockGuard, entry *preparedE
 	return keys, args, nil
 }
 
-// writePreparedEntriesGuarded 用 Pipeline 批量发送逐条原子 guard 脚本。
+// writePreparedEntriesGuarded 供前缀全量替换使用；每条脚本校验 owner，批次整体不具备原子性。
 func (s *RedisStore) writePreparedEntriesGuarded(ctx context.Context, guards []LockGuard, entries []preparedEntry) error {
 	if len(entries) == 0 {
 		return nil
 	}
-	var err error
-	guards, err = cleanLockGuards(guards)
+	guards, err := cleanLockGuards(guards)
 	if err != nil {
 		return errors.Tag(err)
 	}
@@ -192,18 +192,18 @@ func (s *RedisStore) writePreparedEntriesGuarded(ctx context.Context, guards []L
 		end := min(start+defaultWriteBatchChunkSize, len(entries))
 		if err := s.writePreparedEntriesGuardedChunk(ctx, guards, entries[start:end], true); err != nil {
 			if !strings.Contains(strings.ToUpper(err.Error()), "NOSCRIPT") {
-				return errors.Tag(normalizeLockGuardError(err))
+				return errors.Tag(err)
 			}
-			// 全量替换只允许 overwrite，脚本缓存丢失后整批原文重放是幂等的。
+			// 调用方仅传覆盖写；NOSCRIPT 时可整批重放，已成功条目会重新设置同一 TTL 时长。
 			if retryErr := s.writePreparedEntriesGuardedChunk(ctx, guards, entries[start:end], false); retryErr != nil {
-				return errors.Tag(normalizeLockGuardError(retryErr))
+				return errors.Tag(retryErr)
 			}
 		}
 	}
 	return nil
 }
 
-// writePreparedEntriesGuardedChunk 批量发送逐条原子脚本；正常路径只传一次 Lua 原文。
+// writePreparedEntriesGuardedChunk 中各条脚本独立提交，失败不回滚前项。
 func (s *RedisStore) writePreparedEntriesGuardedChunk(ctx context.Context, guards []LockGuard, entries []preparedEntry, useSHA bool) error {
 	pipe := s.client.Pipeline()
 	cmds := make([]pipelineCmd, 0, len(entries))
@@ -218,6 +218,7 @@ func (s *RedisStore) writePreparedEntriesGuardedChunk(ctx context.Context, guard
 			}
 		}
 		var cmd redis.Cmder
+		// 首条 EVAL 装载脚本后才用 SHA，重放批次则全部发送原文。
 		if useSHA && index > 0 {
 			cmd = pipe.EvalSha(ctx, guardedMutationScript.Hash(), keys, args...)
 		} else {
@@ -226,8 +227,9 @@ func (s *RedisStore) writePreparedEntriesGuardedChunk(ctx context.Context, guard
 		cmds = append(cmds, pipelineCmd{key: entry.key, cmd: cmd})
 	}
 	if err := execAndCheckPipeline(ctx, pipe, cmds); err != nil {
+		// 只归一化底层失锁原因，保留批次操作名和失败 key 的诊断信息。
 		return errors.Tag(&PipelineExecError{
-			Operation: "guarded_write_batch", FailedKeys: failedPipelineKeys(cmds), Cause: err,
+			Operation: "guarded_write_batch", FailedKeys: failedPipelineKeys(cmds), Cause: normalizeLockGuardError(err),
 		})
 	}
 	return nil
@@ -244,7 +246,7 @@ func normalizeLockGuardError(err error) error {
 	return err
 }
 
-// knownDistributedClient 判断无需探测即可识别且需要 slot 约束的分布式客户端。
+// knownDistributedClient 仅按客户端接口判断是否需要同槽校验，不执行拓扑探测。
 func (s *RedisStore) knownDistributedClient() bool {
 	if s == nil || s.client == nil {
 		return false
@@ -257,7 +259,7 @@ func (s *RedisStore) knownDistributedClient() bool {
 	}
 }
 
-// isRingTopology 识别必须在 Store 校验期拒绝的 Ring 拓扑；ClusterClient 同时实现两个遍历接口，不能误判。
+// isRingTopology 识别必须在 Store 校验期拒绝的 Ring 拓扑。
 func (s *RedisStore) isRingTopology() bool {
 	if s == nil || s.client == nil {
 		return false
@@ -267,10 +269,11 @@ func (s *RedisStore) isRingTopology() bool {
 	}
 	_, shardScanner := s.client.(redisShardScanner)
 	_, masterScanner := s.client.(redisMasterScanner)
+	// ClusterClient 同时支持分片和主节点遍历，不能因此误判为 Ring。
 	return shardScanner && !masterScanner
 }
 
-// AllowsPrefixMutation 判断前缀在当前明确拓扑下是否具备原子 guard 条件。
+// AllowsPrefixMutation 仅按客户端类型预判前缀能力；实际操作仍须调用 ValidatePrefixMutation。
 func (s *RedisStore) AllowsPrefixMutation(prefix string) bool {
 	prefix = strings.TrimSpace(prefix)
 	if prefix == "" {
@@ -288,7 +291,7 @@ func (s *RedisStore) AllowsPrefixMutation(prefix string) bool {
 	return false
 }
 
-// ValidatePrefixMutation 在 Store 拓扑校验后拒绝 Cluster 普通跨槽前缀。
+// ValidatePrefixMutation 拒绝跨槽前缀及误连 Cluster 的单节点客户端，未知拓扑按不支持返回。
 func (s *RedisStore) ValidatePrefixMutation(ctx context.Context, prefix string) error {
 	if err := s.validate(); err != nil {
 		return errors.Tag(err)
@@ -316,7 +319,7 @@ func (s *RedisStore) ValidatePrefixMutation(ctx context.Context, prefix string) 
 	return errors.Wrapf(ErrRedisTopologyUnsupported, "无法确认Redis客户端拓扑，拒绝前缀[%s]执行强一致操作", prefix)
 }
 
-// detectClusterTopology 探测未暴露节点遍历能力的客户端是否实际连接到 Redis Cluster；未知响应按故障安全返回。
+// detectClusterTopology 在客户端生命周期内缓存已确认拓扑；连接、鉴权和未知响应不缓存。
 func (s *RedisStore) detectClusterTopology(ctx context.Context) (bool, error) {
 	switch s.topologyState.Load() {
 	case redisTopologySingle:
@@ -340,7 +343,7 @@ func (s *RedisStore) detectClusterTopology(ctx context.Context) (bool, error) {
 	return false, errors.Tag(err)
 }
 
-// DeletePatternGuarded 对每批 SCAN 结果原子校验 owner 后删除。
+// DeletePatternGuarded 要求调用方用同一锁域协调匹配 key 的写入。
 func (s *RedisStore) DeletePatternGuarded(ctx context.Context, pattern string, count int64, guards []LockGuard) (int64, error) {
 	if err := s.validate(); err != nil {
 		return 0, errors.Tag(err)
@@ -349,37 +352,6 @@ func (s *RedisStore) DeletePatternGuarded(ctx context.Context, pattern string, c
 	if pattern == "" {
 		return 0, nil
 	}
-	count = normalizeScanCount(count)
-	var deleted atomic.Int64
-	for {
-		var candidates atomic.Int64
-		err := s.forEachScanNode(ctx, func(nodeCtx context.Context, client redis.UniversalClient) error {
-			var cursor uint64
-			for {
-				keys, next, err := client.Scan(nodeCtx, cursor, pattern, count).Result()
-				if err != nil {
-					return errors.Tag(err)
-				}
-				candidates.Add(int64(len(keys)))
-				for start := 0; start < len(keys); start += s.unlinkChunkSize {
-					end := min(start+s.unlinkChunkSize, len(keys))
-					actual, err := s.runGuardedMutation(nodeCtx, client, guards, nil, keys[start:end])
-					deleted.Add(actual)
-					if err != nil {
-						return errors.Tag(err)
-					}
-				}
-				cursor = next
-				if cursor == 0 {
-					return nil
-				}
-			}
-		})
-		if err != nil {
-			return deleted.Load(), errors.Tag(err)
-		}
-		if candidates.Load() == 0 {
-			return deleted.Load(), nil
-		}
-	}
+	// 失败返回已确认删除量，先前成功批次不回滚。
+	return s.deletePatternsExceptGuarded(ctx, []string{pattern}, normalizeScanCount(count), nil, guards)
 }

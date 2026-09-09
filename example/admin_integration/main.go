@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -10,7 +11,8 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"sort"
+	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -39,39 +41,35 @@ const (
 	apiCodeMethodNotAllowed = "method_not_allowed"
 )
 
-// Config 表示示例服务配置。
+// Config 在启动时读取一次；修改环境变量后须重启示例进程。
 type Config struct {
-	HTTPAddr                   string            // HTTPAddr 是示例 HTTP 服务监听地址
-	RedisType                  string            // RedisType 是 Redis 模式，single 表示单节点，cluster 表示集群
-	RedisAddrs                 []string          // RedisAddrs 是 Redis 地址列表，支持单节点或集群
-	RedisAddrMap               map[string]string // RedisAddrMap 用于把容器内集群地址改写为宿主机可访问地址
-	RedisPassword              string            // RedisPassword 是 Redis 密码
-	RedisDB                    int               // RedisDB 是 Redis 单节点模式下的逻辑库编号
-	RedisPoolSize              int               // RedisPoolSize 是 Redis 连接池大小
-	RedisTLS                   bool              // RedisTLS 表示是否启用 TLS
-	RedisTLSInsecureSkipVerify bool              // RedisTLSInsecureSkipVerify 表示是否跳过 TLS 证书校验
+	HTTPAddr                   string            // 默认仅监听本机；路由未接入鉴权
+	RedisType                  string            // 仅允许 single 或 cluster，非法值拒绝启动
+	RedisAddrs                 []string          // single 恰好一个地址；cluster 为可轮换的种子节点
+	RedisAddrMap               map[string]string // RedisAddrMap 按主机名映射地址，保留节点原端口；空 map 不改写
+	RedisPassword              string            // 直接传给 Redis 客户端，不写入日志
+	RedisDB                    int               // RedisDB 是单节点逻辑库编号；Cluster 仅允许 0
+	RedisPoolSize              int               // 每节点连接池大小，必须大于 0
+	RedisTLS                   bool              // single 与 cluster 共用，默认关闭
+	RedisTLSInsecureSkipVerify bool              // RedisTLSInsecureSkipVerify 仅在启用 TLS 时允许，true 会关闭服务端证书身份校验
 }
 
-// clusterSlotsClient 表示执行 CLUSTER SLOTS 的最小客户端能力。
-type clusterSlotsClient interface {
-	ClusterSlots(ctx context.Context) *redis.ClusterSlotsCmd
-}
-
-// User 表示用户缓存对象。
+// User 同时作为内存数据源记录和 JSON 缓存值，字段名保持一致。
 type User struct {
-	ID   int64  `json:"id"`   // ID 是用户 ID
-	Name string `json:"name"` // Name 是用户名称
+	ID   int64  `json:"id"`
+	Name string `json:"name"`
 }
 
-// userModel 定义示例用户数据源接口。
+// userModel 隔离示例 Loader 使用的数据源。
 type userModel interface {
 	FindOne(ctx context.Context, id int64) (*User, error)
+	// FindAll 必须返回当前完整快照，缺项会在全量对账时被删除。
 	FindAll(ctx context.Context) ([]User, error)
 }
 
-// memoryUserModel 表示示例内存用户数据源。
+// memoryUserModel 初始化后只读，可供多个 Loader 并发查询。
 type memoryUserModel struct {
-	users map[int64]User // users 保存示例用户数据
+	users map[int64]User // 按 ID 索引，构造后不再写入
 }
 
 // NewMemoryUserModel 创建示例内存用户数据源。
@@ -94,38 +92,33 @@ func NewMemoryUserModel() *memoryUserModel {
 	}
 }
 
-// FindOne 根据用户 ID 查询单条示例数据。
+// FindOne 从只读内存数据源取得用户副本。
 func (m *memoryUserModel) FindOne(ctx context.Context, id int64) (*User, error) {
-	// ctx 预留给真实数据库或 RPC 场景复用，这里仅保持接口一致。
-	_ = ctx
-
-	// user 是当前命中的示例用户数据。
 	user, ok := m.users[id]
 	if !ok {
+		// 仓储缺失以 nil 表示，由 Loader 转换为缓存层的 ErrNotFound。
 		return nil, nil
 	}
-	// copied 是返回给调用方的副本，避免外部修改内存源数据。
-	copied := user
-	return &copied, nil
+	// map 读取已复制 User，返回该局部值不会暴露源数据的地址。
+	return &user, nil
 }
 
 // FindAll 返回完整用户快照，供前缀目标执行全量刷新。
 func (m *memoryUserModel) FindAll(ctx context.Context) ([]User, error) {
-	// ctx 预留给真实数据库或 RPC 场景复用，这里仅保持接口一致。
-	_ = ctx
 	users := make([]User, 0, len(m.users))
 	for _, user := range m.users {
 		users = append(users, user)
 	}
-	sort.Slice(users, func(left int, right int) bool {
-		return users[left].ID < users[right].ID
+	// 固定全量快照顺序，避免 map 遍历顺序造成预热结果和测试波动。
+	slices.SortFunc(users, func(left, right User) int {
+		return cmp.Compare(left.ID, right.ID)
 	})
 	return users, nil
 }
 
-// UserCache 定义业务侧可复用的用户缓存组件。
+// UserCache 将用户 ID 映射为物理 key，调用方无需拼接命名空间。
 type UserCache struct {
-	manager *tablecache.Manager // manager 是用户缓存管理器
+	manager *tablecache.Manager // 供业务、管理页和预热任务共享锁与并发预算
 }
 
 // NewUserCache 创建示例用户缓存组件。
@@ -133,11 +126,17 @@ func NewUserCache(client redis.UniversalClient, model userModel) (*UserCache, er
 	if model == nil {
 		return nil, errors.Errorf("示例用户数据源不能为空")
 	}
-	// store 是基于 go-redis 的缓存存储实现。
+	// 接口可包装类型化 nil；在创建缓存前拒绝，避免缺失数据源延迟到 Loader 执行时才暴露。
+	modelValue := reflect.ValueOf(model)
+	switch modelValue.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Map, reflect.Ptr, reflect.Slice:
+		if modelValue.IsNil() {
+			return nil, errors.Errorf("示例用户数据源不能为空")
+		}
+	}
 	store := tablecache.NewRedisStore(client)
-	// refreshAll 只在底层拓扑能提供强一致前缀写删时开启；Cluster 继续使用按用户ID预热，避免把普通前缀集中到单槽。
+	// 按客户端类型预判是否参与 RefreshAll，实际前缀操作仍校验拓扑；Cluster 使用按用户 ID 预热。
 	refreshAll := store.AllowsPrefixMutation(exampleKeyPrefix + "user_profile:")
-	// metrics 是示例 Prometheus 指标实现。
 	metrics, err := tablecache.NewPrometheusMetrics(
 		tablecache.WithPrometheusNamespace("admin"),
 		tablecache.WithPrometheusSubsystem("tablecache"),
@@ -145,7 +144,6 @@ func NewUserCache(client redis.UniversalClient, model userModel) (*UserCache, er
 	if err != nil {
 		return nil, errors.Tag(err)
 	}
-	// manager 是统一缓存管理器，负责读穿、刷新、日志和指标。
 	manager, err := tablecache.NewManager(store, []tablecache.Target{
 		{
 			Index:            "user_profile",
@@ -159,6 +157,7 @@ func NewUserCache(client redis.UniversalClient, model userModel) (*UserCache, er
 			AllowEmptyMarker: true,
 			LoaderTimeout:    500 * time.Millisecond,
 			Loader: func(ctx context.Context, params tablecache.LoadParams) ([]tablecache.Entry, error) {
+				// 前缀根请求代表权威全量快照，不能按单个用户查询。
 				if params.Key == params.Target.Key {
 					users, err := model.FindAll(ctx)
 					if err != nil {
@@ -179,12 +178,14 @@ func NewUserCache(client redis.UniversalClient, model userModel) (*UserCache, er
 				if len(keyParts) != 1 {
 					return nil, errors.Errorf("示例用户缓存key参数数量非法")
 				}
-				// userID 是当前请求命中的用户 ID。
 				userID, err := strconv.ParseInt(keyParts[0], 10, 64)
 				if err != nil {
 					return nil, errors.Tag(err)
 				}
-				// user 是当前回源查到的用户数据。
+				// 同一用户只保留规范十进制 key，避免 01、+1 等别名在刷新后留下旧副本。
+				if userID <= 0 || strconv.FormatInt(userID, 10) != keyParts[0] {
+					return nil, errors.Errorf("示例用户缓存key参数必须是规范的正整数")
+				}
 				user, err := model.FindOne(ctx, userID)
 				if err != nil {
 					return nil, errors.Tag(err)
@@ -227,10 +228,7 @@ func (c *UserCache) Manager() *tablecache.Manager {
 
 // GetForBiz 在业务读取链路中直接执行读穿缓存。
 func (c *UserCache) GetForBiz(ctx context.Context, userID int64) (*User, error) {
-	// user 是当前请求的反序列化目标对象。
 	var user User
-
-	// result 是当前读穿流程的最终读取状态。
 	result, err := c.manager.LoadThrough(ctx, c.key(userID), &user, nil)
 	if err != nil {
 		return nil, errors.Tag(err)
@@ -238,9 +236,7 @@ func (c *UserCache) GetForBiz(ctx context.Context, userID int64) (*User, error) 
 	if result.State == tablecache.LookupStateHit {
 		return &user, nil
 	}
-	if result.State == tablecache.LookupStateEmpty {
-		return nil, nil
-	}
+	// miss 和空值占位都表示当前没有可返回的用户，不暴露未填充的零值对象。
 	return nil, nil
 }
 
@@ -251,21 +247,18 @@ func (c *UserCache) RefreshFromAdmin(ctx context.Context, userID int64) error {
 
 // WarmupByTaskWithSummary 处理定时预热任务并返回标准批量刷新响应。
 func (c *UserCache) WarmupByTaskWithSummary(ctx context.Context, userIDs []int64) (tablecache.RefreshBatchAdminResponse, error) {
-	// keys 保存待预热的缓存 key 列表。
 	keys := make([]string, 0, len(userIDs))
 	for _, userID := range userIDs {
 		keys = append(keys, c.key(userID))
 	}
-	// results 和 summary 用于直接构造后台标准 JSON 响应。
 	results, summary, err := c.manager.RefreshByKeysWithSummary(ctx, keys)
 	return tablecache.BuildRefreshBatchAdminResponseWithSummary(results, summary, err), errors.Tag(err)
 }
 
 // LoadThroughBatchForAdmin 处理管理页批量读缓存状态。
 func (c *UserCache) LoadThroughBatchForAdmin(ctx context.Context, userIDs []int64) (tablecache.LoadThroughBatchAdminResponse, error) {
-	// items 是批量读穿请求列表。
 	items := make([]tablecache.LoadThroughItem, 0, len(userIDs))
-	// users 是批量反序列化承载对象。
+	// 每个批量项持有独立接收位置，不能让并发读穿写入同一个 User。
 	users := make([]User, len(userIDs))
 	for index, userID := range userIDs {
 		items = append(items, tablecache.LoadThroughItem{
@@ -273,7 +266,6 @@ func (c *UserCache) LoadThroughBatchForAdmin(ctx context.Context, userIDs []int6
 			Dest: &users[index],
 		})
 	}
-	// results 和 summary 用于直接构造后台标准 JSON 响应。
 	results, summary, err := c.manager.LoadThroughBatchWithSummaryOptions(ctx, items, tablecache.LoadThroughBatchOptions{
 		Concurrency: 4,
 		DefaultOptions: tablecache.LoadThroughOptions{
@@ -284,25 +276,24 @@ func (c *UserCache) LoadThroughBatchForAdmin(ctx context.Context, userIDs []int6
 	return tablecache.BuildLoadThroughBatchAdminResponseWithSummary(results, summary, err), errors.Tag(err)
 }
 
-// ServiceContext 汇总示例服务运行时依赖。
+// ServiceContext 保存启动期装配后由各路由共享的组件。
 type ServiceContext struct {
-	Redis     redis.UniversalClient // Redis 是全局 Redis 客户端
-	Cache     *UserCache            // Cache 是用户缓存组件
-	TableList []tablecache.Item     // TableList 是缓存管理页展示列表
+	Redis     redis.UniversalClient // 连接由服务退出路径统一关闭
+	Cache     *UserCache            // 业务读取、管理操作和预热共用同一 Manager
+	TableList []tablecache.Item     // 启动时取得的展示快照，运行期只读
 }
 
-// NewServiceContext 创建示例服务上下文。
+// NewServiceContext 在 Redis 通过连通性检查后装配用户缓存。
 func NewServiceContext(config Config) (*ServiceContext, error) {
-	// client 是示例 Redis 通用客户端，支持单节点和集群地址改写。
 	client, err := newRedisClient(config)
 	if err != nil {
 		return nil, errors.Tag(err)
 	}
 	// model 是示例内存数据源，真实项目可替换成 GORM、RPC 或其它仓储实现。
 	model := NewMemoryUserModel()
-	// cache 是业务侧统一复用的用户缓存组件。
 	cache, err := NewUserCache(client, model)
 	if err != nil {
+		// 缓存初始化失败时连接尚未交给服务，必须在此释放。
 		_ = client.Close()
 		return nil, errors.Tag(err)
 	}
@@ -313,9 +304,9 @@ func NewServiceContext(config Config) (*ServiceContext, error) {
 	}, nil
 }
 
-// CacheLogic 封装管理页和业务侧共用逻辑。
+// CacheLogic 展示业务层的缓存接入位置；这里只演示调用关系，不代替鉴权和审计。
 type CacheLogic struct {
-	svcCtx *ServiceContext // svcCtx 是服务上下文
+	svcCtx *ServiceContext
 }
 
 // NewCacheLogic 创建缓存逻辑对象。
@@ -323,10 +314,8 @@ func NewCacheLogic(svcCtx *ServiceContext) *CacheLogic {
 	return &CacheLogic{svcCtx: svcCtx}
 }
 
-// ListItems 返回管理页缓存目标列表。
+// ListItems 返回启动时生成的展示列表，调用方应只读使用。
 func (l *CacheLogic) ListItems(ctx context.Context) []tablecache.Item {
-	// ctx 预留给真实鉴权、审计和链路追踪场景复用。
-	_ = ctx
 	return l.svcCtx.TableList
 }
 
@@ -342,31 +331,28 @@ func (l *CacheLogic) RefreshUserFromAdmin(ctx context.Context, userID int64) err
 
 // WarmupUsers 处理定时预热任务并返回标准批量刷新响应。
 func (l *CacheLogic) WarmupUsers(ctx context.Context, userIDs []int64) (tablecache.RefreshBatchAdminResponse, error) {
-	// response 是当前预热任务的标准响应结构。
 	response, err := l.svcCtx.Cache.WarmupByTaskWithSummary(ctx, userIDs)
 	return response, errors.Tag(err)
 }
 
 // ReadUsersForAdmin 处理管理页批量读取缓存状态。
 func (l *CacheLogic) ReadUsersForAdmin(ctx context.Context, userIDs []int64) (tablecache.LoadThroughBatchAdminResponse, error) {
-	// response 是当前批量读穿的标准响应结构。
 	response, err := l.svcCtx.Cache.LoadThroughBatchForAdmin(ctx, userIDs)
 	return response, errors.Tag(err)
 }
 
-// userIDRequest 表示单个用户操作请求。
+// userIDRequest 在 HTTP 入口校验 ID 为正数后才调用缓存。
 type userIDRequest struct {
-	UserID int64 `json:"userId"` // UserID 是单个用户 ID
+	UserID int64 `json:"userId"`
 }
 
-// userIDsRequest 表示多个用户操作请求。
+// userIDsRequest 承载管理页批量操作的用户 ID，输入边界由 normalizeUserIDs 统一校验。
 type userIDsRequest struct {
-	UserIDs []int64 `json:"userIds"` // UserIDs 是多个用户 ID
+	UserIDs []int64 `json:"userIds"`
 }
 
 // initLogger 初始化示例统一日志实现。
 func initLogger() {
-	// handler 是 slog JSON 输出处理器。
 	handler := slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
 		Level: slog.LevelInfo,
 	})
@@ -376,12 +362,10 @@ func initLogger() {
 
 // loadConfig 加载并校验示例配置，非法环境变量直接返回错误。
 func loadConfig() (Config, error) {
-	// redisAddrsText 是环境变量中的 Redis 地址文本。
 	redisAddrsText := strings.TrimSpace(os.Getenv("TABLECACHE_REDIS_ADDRS"))
 	if redisAddrsText == "" {
 		redisAddrsText = defaultRedisAddr
 	}
-	// redisAddrs 是当前生效的 Redis 地址列表。
 	redisAddrs := make([]string, 0)
 	for _, addr := range strings.Split(redisAddrsText, ",") {
 		addr = strings.TrimSpace(addr)
@@ -390,19 +374,16 @@ func loadConfig() (Config, error) {
 		}
 	}
 	if len(redisAddrs) == 0 {
-		redisAddrs = []string{defaultRedisAddr}
+		return Config{}, errors.Errorf("TABLECACHE_REDIS_ADDRS必须包含有效地址")
 	}
-	// redisType 是当前示例使用的 Redis 模式。
 	redisType := strings.ToLower(getenvDefault("TABLECACHE_REDIS_TYPE", defaultRedisType))
 	if redisType != "single" && redisType != "cluster" {
 		return Config{}, errors.Errorf("TABLECACHE_REDIS_TYPE只支持single或cluster")
 	}
-	// redisDB 是当前生效的 Redis DB。
 	redisDB, err := strconv.Atoi(getenvDefault("TABLECACHE_REDIS_DB", "0"))
 	if err != nil || redisDB < 0 {
 		return Config{}, errors.Errorf("TABLECACHE_REDIS_DB必须是非负整数")
 	}
-	// redisPoolSize 是当前生效的连接池大小。
 	redisPoolSize, err := strconv.Atoi(getenvDefault("TABLECACHE_REDIS_POOL_SIZE", "20"))
 	if err != nil || redisPoolSize <= 0 {
 		return Config{}, errors.Errorf("TABLECACHE_REDIS_POOL_SIZE必须是正整数")
@@ -438,7 +419,6 @@ func loadConfig() (Config, error) {
 
 // getenvDefault 返回环境变量值，若为空则回退到默认值。
 func getenvDefault(key string, defaultValue string) string {
-	// value 是当前环境变量值。
 	value := strings.TrimSpace(os.Getenv(key))
 	if value == "" {
 		return defaultValue
@@ -496,6 +476,12 @@ func validateConfig(config Config) error {
 	if len(config.RedisAddrs) == 0 {
 		return errors.Errorf("RedisAddrs不能为空")
 	}
+	// go-redis 会将空地址替换为 localhost:6379，必须在创建客户端前拒绝配置缺项。
+	for _, addr := range config.RedisAddrs {
+		if strings.TrimSpace(addr) == "" {
+			return errors.Errorf("RedisAddrs不能包含空地址")
+		}
+	}
 	if config.RedisType == "single" && len(config.RedisAddrs) != 1 {
 		return errors.Errorf("single模式只能配置一个Redis地址")
 	}
@@ -521,45 +507,46 @@ func buildRedisTLSConfig(config Config) *tls.Config {
 	}
 }
 
-// newRedisClient 根据配置创建单节点或集群 Redis 客户端，并在集群模式下支持地址改写。
+// newRedisClient 只向调用方交付已通过连通性检查的 Redis 客户端。
 func newRedisClient(config Config) (redis.UniversalClient, error) {
 	if err := validateConfig(config); err != nil {
 		return nil, errors.Tag(err)
 	}
 	tlsConfig := buildRedisTLSConfig(config)
+	var client redis.UniversalClient
 	if config.RedisType == "cluster" {
-		client := redis.NewClusterClient(&redis.ClusterOptions{
+		client = redis.NewClusterClient(&redis.ClusterOptions{
 			Addrs:     config.RedisAddrs,
 			Password:  config.RedisPassword,
 			PoolSize:  config.RedisPoolSize,
 			TLSConfig: tlsConfig,
+			// 让 Manager 的上下文期限约束节点读写，避免退回默认连接超时。
+			ContextTimeoutEnabled: true,
+			// 使用可改写地址的拓扑回调，使容器公布的节点地址可从宿主机访问。
 			ClusterSlots: func(ctx context.Context) ([]redis.ClusterSlot, error) {
 				return loadClusterSlotsWithAddrMap(ctx, config.RedisAddrs, config.RedisPassword, tlsConfig, config.RedisAddrMap)
 			},
 		})
-		if err := client.Ping(context.Background()).Err(); err != nil {
-			_ = client.Close()
-			return nil, errors.Tag(err)
-		}
-		return client, nil
+	} else {
+		client = redis.NewClient(&redis.Options{
+			Addr:      config.RedisAddrs[0],
+			Password:  config.RedisPassword,
+			DB:        config.RedisDB,
+			PoolSize:  config.RedisPoolSize,
+			TLSConfig: tlsConfig,
+			// 请求已超时时，不能继续等待默认读超时后把迟到响应作为命中返回。
+			ContextTimeoutEnabled: true,
+		})
 	}
-	// client 是单节点 Redis 客户端。
-	client := redis.NewClient(&redis.Options{
-		Addr:      config.RedisAddrs[0],
-		Password:  config.RedisPassword,
-		DB:        config.RedisDB,
-		PoolSize:  config.RedisPoolSize,
-		TLSConfig: tlsConfig,
-	})
 	if err := client.Ping(context.Background()).Err(); err != nil {
+		// 校验失败的客户端未交付给调用方，在此关闭以免泄漏连接。
 		_ = client.Close()
 		return nil, errors.Tag(err)
 	}
 	return client, nil
 }
 
-// loadClusterSlotsWithAddrMap 从任一可用种子节点读取槽位信息，并把容器 hostname 改写为宿主机地址。
-// Redis 7 及以上优先使用 ClusterShards；Redis 6.2 使用 ClusterSlots。
+// loadClusterSlotsWithAddrMap 通过种子节点取得宿主机可访问的集群拓扑。
 func loadClusterSlotsWithAddrMap(ctx context.Context, addrs []string, password string, tlsConfig *tls.Config, addrMap map[string]string) ([]redis.ClusterSlot, error) {
 	var lastErr error
 	for _, addr := range addrs {
@@ -567,10 +554,14 @@ func loadClusterSlotsWithAddrMap(ctx context.Context, addrs []string, password s
 			Addr:      addr,
 			Password:  password,
 			TLSConfig: tlsConfig,
+			// 拓扑探测与数据命令共用调用方期限，避免种子探测拖长整体请求。
+			ContextTimeoutEnabled: true,
 		})
 		slots, err := loadClusterTopologySlots(ctx, seedClient, addrMap)
+		// 种子连接仅用于本次探测，不能随拓扑刷新累积。
 		_ = seedClient.Close()
 		if err != nil {
+			// 单个种子失败仍尝试后续地址，全部失败时保留最后一次原因。
 			lastErr = err
 			continue
 		}
@@ -582,16 +573,17 @@ func loadClusterSlotsWithAddrMap(ctx context.Context, addrs []string, password s
 	return nil, errors.Tag(lastErr)
 }
 
-// loadClusterTopologySlots 按 Redis 服务端能力选择 ClusterShards 或 ClusterSlots。
+// loadClusterTopologySlots 将服务端拓扑转换为 go-redis 所需的槽位列表。
 func loadClusterTopologySlots(ctx context.Context, seedClient *redis.Client, addrMap map[string]string) ([]redis.ClusterSlot, error) {
 	shards, err := seedClient.ClusterShards(ctx).Result()
 	if err == nil {
-		return clusterShardsToSlots(shards, addrMap), nil
+		return clusterShardsToSlots(shards, addrMap, seedClient.Options().TLSConfig != nil), nil
 	}
+	// 只有命令不受支持才允许回退，认证或网络错误不能伪装成旧版本。
 	if !isClusterShardsUnsupported(err) {
 		return nil, errors.Tag(err)
 	}
-	slots, err := loadClusterSlots(ctx, seedClient)
+	slots, err := seedClient.ClusterSlots(ctx).Result()
 	if err != nil {
 		return nil, errors.Tag(err)
 	}
@@ -603,20 +595,14 @@ func loadClusterTopologySlots(ctx context.Context, seedClient *redis.Client, add
 	return slots, nil
 }
 
-// loadClusterSlots 通过 ClusterSlots 命令读取槽位信息。
-func loadClusterSlots(ctx context.Context, client clusterSlotsClient) ([]redis.ClusterSlot, error) {
-	slots, err := client.ClusterSlots(ctx).Result()
-	return slots, errors.Tag(err)
-}
-
 // clusterShardsToSlots 把 Redis 7 的 ClusterShards 结果转换成 go-redis ClusterSlots 回调需要的结构。
-func clusterShardsToSlots(shards []redis.ClusterShard, addrMap map[string]string) []redis.ClusterSlot {
+func clusterShardsToSlots(shards []redis.ClusterShard, addrMap map[string]string, useTLS bool) []redis.ClusterSlot {
 	slots := make([]redis.ClusterSlot, 0, len(shards))
 	for _, shard := range shards {
 		masters := make([]redis.ClusterNode, 0, 1)
 		replicas := make([]redis.ClusterNode, 0, len(shard.Nodes))
 		for _, node := range shard.Nodes {
-			addr := rewriteClusterAddr(clusterShardNodeAddr(node), addrMap)
+			addr := rewriteClusterAddr(clusterShardNodeAddr(node, useTLS), addrMap)
 			if strings.TrimSpace(addr) == "" {
 				continue
 			}
@@ -630,6 +616,7 @@ func clusterShardsToSlots(shards []redis.ClusterShard, addrMap map[string]string
 				replicas = append(replicas, clusterNode)
 			}
 		}
+		// go-redis 将 Nodes 首项视为 master，不能直接沿用服务端的节点排列。
 		nodes := append(masters, replicas...)
 		if len(nodes) == 0 {
 			continue
@@ -645,23 +632,20 @@ func clusterShardsToSlots(shards []redis.ClusterShard, addrMap map[string]string
 	return slots
 }
 
-// clusterShardNodeAddr 返回 ClusterShards 节点的可连接地址。
-func clusterShardNodeAddr(node redis.Node) string {
-	host := strings.TrimSpace(node.Endpoint)
-	if host == "" {
-		host = strings.TrimSpace(node.Hostname)
-	}
-	if host == "" {
-		host = strings.TrimSpace(node.IP)
-	}
+// clusterShardNodeAddr 生成与客户端传输配置匹配的节点地址。
+func clusterShardNodeAddr(node redis.Node, useTLS bool) string {
+	// 优先使用服务端 endpoint，其次是公布主机名和 IP。
+	host := cmp.Or(strings.TrimSpace(node.Endpoint), strings.TrimSpace(node.Hostname), strings.TrimSpace(node.IP))
 	if host == "" {
 		return ""
 	}
+	// endpoint 已携带端口时保留服务端公布值。
 	if _, _, err := net.SplitHostPort(host); err == nil {
 		return host
 	}
 	port := node.Port
-	if port <= 0 {
+	// 双端口节点须按客户端 TLS 配置选端口，避免向明文端口发起 TLS 握手。
+	if node.TLSPort > 0 && (useTLS || port <= 0) {
 		port = node.TLSPort
 	}
 	if port <= 0 {
@@ -695,13 +679,15 @@ func rewriteClusterAddr(addr string, addrMap map[string]string) string {
 	return net.JoinHostPort(mappedHost, port)
 }
 
-// decodeJSONBody 限制请求体大小、拒绝未知字段，并确保请求体只包含一个 JSON 对象。
+// decodeJSONBody 将一个受大小限制的 JSON 对象解码到请求结构。
 func decodeJSONBody(writer http.ResponseWriter, request *http.Request, dest any) error {
 	decoder := json.NewDecoder(http.MaxBytesReader(writer, request.Body, maxRequestBodyBytes))
+	// 字段拼写错误必须报错，不能静默忽略后执行缺省操作。
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(dest); err != nil {
 		return errors.Tag(err)
 	}
+	// 首次解码成功不代表正文结束，继续拒绝尾随对象或其它内容。
 	if err := decoder.Decode(&struct{}{}); err != io.EOF {
 		if err == nil {
 			return errors.Errorf("请求体只能包含一个JSON对象")
@@ -719,11 +705,12 @@ func validateUserID(userID int64) error {
 	return nil
 }
 
-// normalizeUserIDs 校验批量上限并去重，避免重复请求放大缓存和回源压力。
+// normalizeUserIDs 生成可供批量缓存操作使用的用户 ID 列表。
 func normalizeUserIDs(userIDs []int64) ([]int64, error) {
 	if len(userIDs) == 0 {
 		return nil, errors.Errorf("userIds不能为空")
 	}
+	// 上限约束原始项数，不能通过大量重复 ID 绕过去重前的输入限制。
 	if len(userIDs) > maxBatchUserIDs {
 		return nil, errors.Errorf("userIds不能超过%d项", maxBatchUserIDs)
 	}
@@ -733,6 +720,7 @@ func normalizeUserIDs(userIDs []int64) ([]int64, error) {
 		if err := validateUserID(userID); err != nil {
 			return nil, errors.Tag(err)
 		}
+		// 保留首次出现的顺序，重复 ID 不额外占用缓存与回源预算。
 		if _, ok := seen[userID]; ok {
 			continue
 		}
@@ -769,11 +757,11 @@ func logSafeError(event string, err error) {
 	slog.Error(event, "error_type", fmt.Sprintf("%T", err))
 }
 
-// registerRoutes 注册示例 HTTP 路由。
+// registerRoutes 仅用于启动期装配，须对同一 mux 调用一次。
 func registerRoutes(mux *http.ServeMux, svcCtx *ServiceContext) {
-	// cacheLogic 是缓存相关业务逻辑对象。
 	cacheLogic := NewCacheLogic(svcCtx)
 
+	// 以下示例路由未接入业务鉴权，实际服务须在这一层加入访问控制。
 	mux.Handle("/metrics", promhttp.Handler())
 	mux.HandleFunc("/tablecache/items", func(writer http.ResponseWriter, request *http.Request) {
 		if !requireMethod(writer, request, http.MethodGet) {
@@ -790,7 +778,6 @@ func registerRoutes(mux *http.ServeMux, svcCtx *ServiceContext) {
 		if !requireMethod(writer, request, http.MethodPost) {
 			return
 		}
-		// payload 是当前请求体。
 		var payload userIDRequest
 		if err := decodeJSONBody(writer, request, &payload); err != nil {
 			logSafeError("tablecache_request_invalid", err)
@@ -816,7 +803,6 @@ func registerRoutes(mux *http.ServeMux, svcCtx *ServiceContext) {
 		if !requireMethod(writer, request, http.MethodPost) {
 			return
 		}
-		// payload 是当前批量预热请求体。
 		var payload userIDsRequest
 		if err := decodeJSONBody(writer, request, &payload); err != nil {
 			logSafeError("tablecache_request_invalid", err)
@@ -838,7 +824,6 @@ func registerRoutes(mux *http.ServeMux, svcCtx *ServiceContext) {
 		if !requireMethod(writer, request, http.MethodPost) {
 			return
 		}
-		// payload 是当前批量读缓存请求体。
 		var payload userIDsRequest
 		if err := decodeJSONBody(writer, request, &payload); err != nil {
 			logSafeError("tablecache_request_invalid", err)
@@ -860,15 +845,12 @@ func registerRoutes(mux *http.ServeMux, svcCtx *ServiceContext) {
 		if !requireMethod(writer, request, http.MethodGet) {
 			return
 		}
-		// userIDText 是 URL 查询参数中的用户 ID 文本。
 		userIDText := strings.TrimSpace(request.URL.Query().Get("userId"))
-		// userID 是解析后的用户 ID。
 		userID, err := strconv.ParseInt(userIDText, 10, 64)
 		if err != nil || validateUserID(userID) != nil {
 			writeAPIError(writer, http.StatusBadRequest, tablecache.AdminCodeInvalidRequest, "请求参数错误")
 			return
 		}
-		// user 是业务接口读取到的用户对象。
 		user, err := cacheLogic.GetBizUser(request.Context(), userID)
 		if err != nil {
 			logSafeError("tablecache_biz_read_failed", err)
@@ -884,23 +866,22 @@ func registerRoutes(mux *http.ServeMux, svcCtx *ServiceContext) {
 	})
 }
 
-// writeJSON 统一输出 JSON 响应。
+// writeJSON 按调用方选定的状态码输出 JSON 响应。
 func writeJSON(writer http.ResponseWriter, statusCode int, value any) {
 	writer.Header().Set("Content-Type", "application/json; charset=utf-8")
 	writer.WriteHeader(statusCode)
 	if err := json.NewEncoder(writer).Encode(value); err != nil {
+		// 响应头已经提交，不能再写错误正文，只记录脱敏日志。
 		logSafeError("tablecache_response_encode_failed", err)
 	}
 }
 
 // run 启动示例并在初始化或监听失败时返回错误。
 func run() error {
-	// config 是示例服务配置。
 	config, err := loadConfig()
 	if err != nil {
 		return errors.Tag(err)
 	}
-	// svcCtx 是示例服务上下文。
 	svcCtx, err := NewServiceContext(config)
 	if err != nil {
 		return errors.Tag(err)
@@ -911,11 +892,9 @@ func run() error {
 		}
 	}()
 
-	// mux 是示例 HTTP 路由复用器。
 	mux := http.NewServeMux()
 	registerRoutes(mux, svcCtx)
 
-	// server 是示例 HTTP 服务实例。
 	server := &http.Server{
 		Addr:              config.HTTPAddr,
 		Handler:           mux,
@@ -926,7 +905,7 @@ func run() error {
 		MaxHeaderBytes:    1 << 20,
 	}
 
-	// 启动日志只记录模式和节点数，不输出 Redis 地址或认证信息。
+	// 启动日志记录 HTTP 监听地址、Redis 模式和节点数，不输出 Redis 地址或认证信息。
 	utils.Log().Info("admin_integration_example_started", "addr", config.HTTPAddr, "redis_type", config.RedisType, "redis_nodes", len(config.RedisAddrs))
 	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		return errors.Tag(err)
@@ -936,7 +915,6 @@ func run() error {
 
 // main 启动管理后台接入的最小可运行示例。
 func main() {
-	// 统一初始化项目日志。
 	initLogger()
 	if err := run(); err != nil {
 		logSafeError("admin_integration_example_failed", err)

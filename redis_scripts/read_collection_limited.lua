@@ -1,4 +1,6 @@
--- 在同一 Redis 执行边界内检查集合规模并读取完整值，避免并发变更绕过读取上限。
+-- KEYS=[业务key, 可选完成代际key]；ARGV=[hash/list/set/zset, 最大成员数]，代际缺失返回false。
+-- 返回[tablecache_collection_miss,代际]、[tablecache_collection_too_large,代际,成员数]或[tablecache_collection_hit,代际,值]。
+-- 值沿用Redis命令形状：Hash为[field,value...]、ZSet为[member,score...]。
 
 local key = KEYS[1]
 local kind = ARGV[1]
@@ -32,6 +34,7 @@ end
 if size == 0 then
 	return {"tablecache_collection_miss", generation}
 end
+-- 计数和取值共用 Lua 原子边界，防止检查后增长绕过上限。
 if size > limit then
 	return {"tablecache_collection_too_large", generation, size}
 end

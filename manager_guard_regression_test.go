@@ -40,7 +40,7 @@ func (s *delayedBusinessMutationStore) ApplyMutation(ctx context.Context, mutati
 	return s.RedisStore.ApplyMutation(ctx, mutation)
 }
 
-// TestManagerGuardRejectsOldOwnerWrite 验证 owner 复核与业务写之间不再存在 TOCTOU。
+// TestManagerGuardRejectsOldOwnerWrite 验证 owner 复核后失锁仍会阻止业务写入。
 func TestManagerGuardRejectsOldOwnerWrite(t *testing.T) {
 	ctx := context.Background()
 	server := runStandaloneRedis(t)

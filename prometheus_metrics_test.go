@@ -169,13 +169,26 @@ func findMetric(t *testing.T, metricFamilies []*dto.MetricFamily, name string, l
 	return nil
 }
 
-// matchMetricLabels 判断指标样本标签是否完全匹配。
+// TestMetricLabelsRequireMatchingNames 防止空标签值掩盖标签名称错误。
+func TestMetricLabelsRequireMatchingNames(t *testing.T) {
+	name, value := "index", ""
+	metric := &dto.Metric{Label: []*dto.LabelPair{{Name: &name, Value: &value}}}
+	if matchMetricLabels(metric, map[string]string{"result": ""}) {
+		t.Fatal("different label names matched because both values were empty")
+	}
+	if !matchMetricLabels(metric, map[string]string{"index": ""}) {
+		t.Fatal("matching empty label was rejected")
+	}
+}
+
+// matchMetricLabels 同时核对名称和值，缺失标签不能用 map 零值代替。
 func matchMetricLabels(metric *dto.Metric, labels map[string]string) bool {
 	if len(metric.GetLabel()) != len(labels) {
 		return false
 	}
 	for _, labelPair := range metric.GetLabel() {
-		if labels[labelPair.GetName()] != labelPair.GetValue() {
+		value, exists := labels[labelPair.GetName()]
+		if !exists || value != labelPair.GetValue() {
 			return false
 		}
 	}

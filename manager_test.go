@@ -3,7 +3,9 @@ package tablecache
 import (
 	"context"
 	"encoding/json"
+	stdErrors "errors"
 	"fmt"
+	"net"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,6 +18,11 @@ import (
 	miniredisserver "github.com/alicebob/miniredis/v2/server"
 	"github.com/redis/go-redis/v9"
 )
+
+// testContext 为 Go 1.22 测试提供基础上下文；取消场景在用例内显式派生并控制时序。
+func testContext() context.Context {
+	return context.Background()
+}
 
 // runStandaloneRedis 创建明确模拟 standalone 拓扑的 miniredis，避免测试放宽生产 fail-close 判定。
 func runStandaloneRedis(t *testing.T) *miniredis.Miniredis {
@@ -88,7 +95,7 @@ func TestManagerItemsExposeTitle(t *testing.T) {
 	}
 }
 
-// TestManagerRefreshByKey 验证指定 key 刷新、TTL 抖动和空值占位能力。
+// TestManagerRefreshByKey 验证指定 key 刷新、正向 TTL 和独立空值占位。
 func TestManagerRefreshByKey(t *testing.T) {
 	ctx := context.Background()
 	server := runStandaloneRedis(t)
@@ -139,7 +146,7 @@ func TestManagerRefreshByKey(t *testing.T) {
 	}
 }
 
-// TestManagerRefreshAll 验证批量刷新只处理允许全量刷新的固定缓存目标。
+// TestManagerRefreshAll 验证批量刷新只处理显式启用 RefreshAll 的目标。
 func TestManagerRefreshAll(t *testing.T) {
 	ctx := context.Background()
 	server := runStandaloneRedis(t)
@@ -503,37 +510,81 @@ func TestManagerReleaseLockSafely(t *testing.T) {
 	}
 }
 
-// TestManagerRefreshStopsAfterLockLost 验证锁续期失败后会立即中止刷新并禁止后续写回。
+// TestManagerRefreshStopsAfterLockLost 验证续期失败保留根因、取消回源并拒绝迟到结果，内部取消错误不触发重开 flight。
 func TestManagerRefreshStopsAfterLockLost(t *testing.T) {
-	ctx := context.Background()
-	server := runStandaloneRedis(t)
-	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
-	store := &lockLostStore{Store: NewRedisStore(client)}
-	logger := &recordingLogger{}
-	manager, err := newTestManager(store, []Target{
-		{
-			Index: "lock-lost",
-			Title: "失锁缓存",
-			Key:   "lock-lost",
-			Type:  TypeString,
-			Loader: func(ctx context.Context, params LoadParams) ([]Entry, error) {
-				time.Sleep(60 * time.Millisecond)
-				return []Entry{{Key: params.Key, Type: TypeString, Value: "should-not-write"}}, nil
-			},
-		},
-	}, WithLockTTL(30*time.Millisecond), WithLogger(logger))
-	if err != nil {
-		t.Fatalf("newTestManager() error = %v", err)
-	}
-	err = manager.RefreshByKey(ctx, defaultPhysicalKey("lock-lost"))
-	if !errors.Is(err, ErrRefreshLockLost) {
-		t.Fatalf("RefreshByKey(lock-lost) error = %v, want ErrRefreshLockLost", err)
-	}
-	if exists := client.Exists(ctx, defaultPhysicalKey("lock-lost")).Val(); exists != 0 {
-		t.Fatalf("lock-lost exists = %d, want 0", exists)
-	}
-	if !logger.contains("event=\"lock_lost\"") {
-		t.Fatalf("lock lost log not found, logs=%v", logger.messages())
+	for _, test := range []struct {
+		name    string
+		failure error
+	}{
+		{name: "owner_mismatch"},
+		{name: "store_error", failure: &net.OpError{Op: "read", Net: "tcp", Err: stdErrors.New("renew unavailable")}},
+		{name: "store_canceled", failure: context.Canceled},
+		{name: "store_deadline", failure: context.DeadlineExceeded},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(testContext(), 5*time.Second)
+			defer cancel()
+			server := runStandaloneRedis(t)
+			client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+			t.Cleanup(func() { _ = client.Close() })
+			loaderStarted := make(chan struct{})
+			observedCancel := make(chan error, 1)
+			var loaderCalls atomic.Int64
+			store := &lockLostStore{Store: NewRedisStore(client), loaderStarted: loaderStarted, failure: test.failure}
+			logger := &recordingLogger{}
+			manager, err := newTestManager(store, []Target{{
+				Index: "lock-lost", Title: "失锁缓存", Key: "lock-lost", Type: TypeString,
+				Loader: func(ctx context.Context, params LoadParams) ([]Entry, error) {
+					// 等待续期失败主动取消，再返回迟到结果；提交前的 owner 复核不能替代这条路径。
+					if loaderCalls.Add(1) == 1 {
+						close(loaderStarted)
+					}
+					<-ctx.Done()
+					select {
+					case observedCancel <- context.Cause(ctx):
+					default:
+					}
+					return []Entry{{Key: params.Key, Type: TypeString, Value: "should-not-write"}}, nil
+				},
+			}}, WithLockTTL(time.Second), WithLockRenewInterval(10*time.Millisecond), WithLogger(logger))
+			if err != nil {
+				t.Fatalf("newTestManager() error = %v", err)
+			}
+			err = manager.RefreshByKey(ctx, defaultPhysicalKey("lock-lost"))
+			var loaderCause error
+			select {
+			case loaderCause = <-observedCancel:
+			default:
+				t.Fatal("refresh returned without canceling the running Loader")
+			}
+			for name, cause := range map[string]error{"refresh": err, "Loader": loaderCause} {
+				if !errors.Is(cause, ErrRefreshLockLost) {
+					t.Errorf("%s cause = %v, want ErrRefreshLockLost", name, cause)
+				}
+				if test.failure != nil && !errors.Is(cause, test.failure) {
+					t.Errorf("%s cause = %v, want original Store error", name, cause)
+				}
+				var expected *net.OpError
+				if stdErrors.As(test.failure, &expected) {
+					var got *net.OpError
+					if !stdErrors.As(cause, &got) || got != expected {
+						t.Errorf("%s cause does not retain typed Store error: %v", name, cause)
+					}
+				}
+			}
+			if calls := loaderCalls.Load(); calls != 1 {
+				t.Errorf("Loader calls = %d, want 1 while caller remains live", calls)
+			}
+			if err := ctx.Err(); err != nil {
+				t.Errorf("live caller expired while processing a Store renewal failure: %v", err)
+			}
+			if exists, readErr := client.Exists(testContext(), defaultPhysicalKey("lock-lost"), manager.lockKey(defaultPhysicalKey("lock-lost"))).Result(); readErr != nil || exists != 0 {
+				t.Errorf("business/lock count = %d, error = %v; want no late value and released lock", exists, readErr)
+			}
+			if !logger.contains("event=\"lock_lost\"") {
+				t.Errorf("lock lost log not found, logs=%v", logger.messages())
+			}
+		})
 	}
 }
 
@@ -588,7 +639,7 @@ func TestManagerPrefixRefreshUsesLayeredLock(t *testing.T) {
 	}
 }
 
-// TestManagerPrefixSingleKeyWaitsFullRefresh 验证单 key 刷新在同前缀全量刷新期间会等待锁释放后再执行。
+// TestManagerPrefixSingleKeyWaitsFullRefresh 验证单 key 刷新等待前缀提交锁，不把全量 Loader 本身视为互斥区。
 func TestManagerPrefixSingleKeyWaitsFullRefresh(t *testing.T) {
 	ctx := context.Background()
 	server := runStandaloneRedis(t)
@@ -794,12 +845,15 @@ func TestManagerDefaultWaitUsesLoaderTimeout(t *testing.T) {
 	}
 }
 
-// TestManagerSingleflight 验证同进程内同一个 key 的并发刷新只打到 Redis 一次。
+// TestManagerSingleflight 验证同一轮并发请求只执行一次 Loader，并共享刷新锁与两次提交锁。
 func TestManagerSingleflight(t *testing.T) {
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(testContext(), 5*time.Second)
+	defer cancel()
 	server := runStandaloneRedis(t)
 	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
 	store := &countingStore{Store: NewRedisStore(client)}
+	releaseLoader := make(chan struct{})
 	var loaderCalls atomic.Int64
 	manager, err := newTestManager(store, []Target{
 		{
@@ -809,7 +863,11 @@ func TestManagerSingleflight(t *testing.T) {
 			Type:  TypeString,
 			Loader: func(ctx context.Context, params LoadParams) ([]Entry, error) {
 				loaderCalls.Add(1)
-				time.Sleep(120 * time.Millisecond)
+				select {
+				case <-releaseLoader:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
 				return []Entry{{Key: params.Key, Type: TypeString, Value: "ok"}}, nil
 			},
 		},
@@ -821,21 +879,33 @@ func TestManagerSingleflight(t *testing.T) {
 	const workers = 32
 	start := make(chan struct{})
 	errs := make(chan error, workers)
-	var wg sync.WaitGroup
-	wg.Add(workers)
-	for i := 0; i < workers; i++ {
+	// RefreshByKey 在 DoChan 注册后首次读取 Done，收齐通知才能证明所有请求属于同一轮。
+	requests := make([]*flightWaitContext, workers)
+	for index := range workers {
+		requestCtx := &flightWaitContext{Context: ctx, joined: make(chan struct{})}
+		requests[index] = requestCtx
 		go func() {
-			defer wg.Done()
 			<-start
-			errs <- manager.RefreshByKey(ctx, defaultPhysicalKey("sf:1"))
+			errs <- manager.RefreshByKey(requestCtx, defaultPhysicalKey("sf:1"))
 		}()
 	}
 	close(start)
-	wg.Wait()
-	close(errs)
-	for err := range errs {
-		if err != nil {
-			t.Fatalf("RefreshByKey(sf:1) error = %v", err)
+	for _, request := range requests {
+		select {
+		case <-request.joined:
+		case <-ctx.Done():
+			t.Fatal("not all requests joined the first flight")
+		}
+	}
+	close(releaseLoader)
+	for range workers {
+		select {
+		case err := <-errs:
+			if err != nil {
+				t.Fatalf("RefreshByKey(sf:1) error = %v", err)
+			}
+		case <-ctx.Done():
+			t.Fatal("shared refresh did not finish")
 		}
 	}
 	if got := loaderCalls.Load(); got != 1 {
@@ -843,6 +913,9 @@ func TestManagerSingleflight(t *testing.T) {
 	}
 	if got := store.acquireCalls.Load(); got != 3 {
 		t.Fatalf("AcquireRefreshLock calls = %d, want 3 key+two commit windows", got)
+	}
+	if got := client.Get(ctx, defaultPhysicalKey("sf:1")).Val(); got != "ok" {
+		t.Fatalf("sf:1 value = %q, want ok", got)
 	}
 }
 
@@ -1015,45 +1088,68 @@ func TestManagerDeleteByKeyAndPrefix(t *testing.T) {
 
 // TestManagerDeleteByKeyWaitsInFlightRefresh 验证单 key 删除会等待同 key 刷新结束后再删除。
 func TestManagerDeleteByKeyWaitsInFlightRefresh(t *testing.T) {
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(testContext(), 5*time.Second)
+	defer cancel()
 	server := runStandaloneRedis(t)
 	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	store := &lockContentionStore{RedisStore: NewRedisStore(client), contended: make(chan struct{})}
 	loaderStarted := make(chan struct{})
 	releaseLoader := make(chan struct{})
-	manager, err := newTestManager(NewRedisStore(client), []Target{{
+	manager, err := newTestManager(store, []Target{{
 		Index: "delete-race",
 		Title: "删除刷新竞态缓存",
 		Key:   "delete-race:",
 		Type:  TypeString,
 		Loader: func(ctx context.Context, params LoadParams) ([]Entry, error) {
 			close(loaderStarted)
-			<-releaseLoader
+			select {
+			case <-releaseLoader:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
 			return []Entry{{Key: params.Key, Type: TypeString, Value: "stale"}}, nil
 		},
 	}}, WithWait(5*time.Millisecond, 200))
 	if err != nil {
 		t.Fatalf("newTestManager() error = %v", err)
 	}
+	store.lockKey = manager.lockKey(defaultPhysicalKey("delete-race:1"))
 	refreshDone := make(chan error, 1)
 	go func() {
 		refreshDone <- manager.RefreshByKey(ctx, defaultPhysicalKey("delete-race:1"))
 	}()
-	<-loaderStarted
+	select {
+	case <-loaderStarted:
+	case <-ctx.Done():
+		t.Fatal("refresh did not enter Loader")
+	}
 	deleteDone := make(chan error, 1)
 	go func() {
 		deleteDone <- manager.DeleteByKey(ctx, defaultPhysicalKey("delete-race:1"))
 	}()
+	// 删除实际抢锁失败后再放行 Loader，确保最终删除发生在同 key 刷新提交之后。
 	select {
-	case err := <-deleteDone:
-		t.Fatalf("DeleteByKey completed before refresh released, err=%v", err)
-	case <-time.After(20 * time.Millisecond):
+	case <-store.contended:
+	case <-ctx.Done():
+		t.Fatal("delete did not contend for the in-flight refresh lock")
 	}
 	close(releaseLoader)
-	if err := <-refreshDone; err != nil {
-		t.Fatalf("RefreshByKey(delete-race:1) error = %v", err)
+	select {
+	case err := <-refreshDone:
+		if err != nil {
+			t.Fatalf("RefreshByKey(delete-race:1) error = %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("refresh did not finish")
 	}
-	if err := <-deleteDone; err != nil {
-		t.Fatalf("DeleteByKey(delete-race:1) error = %v", err)
+	select {
+	case err := <-deleteDone:
+		if err != nil {
+			t.Fatalf("DeleteByKey(delete-race:1) error = %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("delete did not finish")
 	}
 	if exists := client.Exists(ctx, defaultPhysicalKey("delete-race:1")).Val(); exists != 0 {
 		t.Fatalf("delete-race:1 exists = %d, want 0 after DeleteByKey", exists)
@@ -1138,9 +1234,10 @@ func TestManagerDeleteRejectsUnregisteredKey(t *testing.T) {
 
 // TestManagerDeleteByPrefixConcurrentPatterns 验证大 keyspace 场景下多个删除 pattern 可以按配置并发执行。
 func TestManagerDeleteByPrefixConcurrentPatterns(t *testing.T) {
-	ctx := context.Background()              // ctx 表示本次前缀删除测试的生命周期上下文
-	store := &concurrentDeletePatternStore{} // store 模拟慢速 DeletePattern，用于观察 Manager 是否并发调度多个 pattern
-	targets := []Target{{                    // targets 只注册一个前缀目标，确保 DeleteByPrefix 的并发来自业务 key 与内部元信息 pattern
+	ctx := context.Background()
+	store := &concurrentDeletePatternStore{}
+	// 单个前缀也会生成多类删除 pattern，观察到的并发不能来自多个注册目标。
+	targets := []Target{{
 		Index: "fast-delete",
 		Title: "快速前缀删除缓存",
 		Key:   "fast:",
@@ -1163,11 +1260,11 @@ func TestManagerDeleteByPrefixConcurrentPatterns(t *testing.T) {
 
 // TestManagerDeleteByPrefixUsesPrefixIndex 验证前缀全量刷新建立索引后，DeleteByPrefix 可绕开全库 SCAN。
 func TestManagerDeleteByPrefixUsesPrefixIndex(t *testing.T) {
-	ctx := context.Background()                                             // ctx 表示本次索引快删测试的生命周期上下文
-	server := runStandaloneRedis(t)                                         // server 提供内存 Redis，用于观察索引集合与业务 key 状态
-	client := redis.NewClient(&redis.Options{Addr: server.Addr()})          // client 是 RedisStore 使用的底层客户端
-	store := &deletePatternCountingStore{RedisStore: NewRedisStore(client)} // store 统计 DeletePattern 调用次数，用于确认第二次删除没有走全库 SCAN
-	manager, err := newTestManager(store, []Target{{                        // manager 注册前缀目标，RefreshByKey(prefix) 会触发全量刷新并建立可信索引
+	ctx := context.Background()
+	server := runStandaloneRedis(t)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	store := &deletePatternCountingStore{RedisStore: NewRedisStore(client)}
+	manager, err := newTestManager(store, []Target{{
 		Index: "indexed",
 		Title: "索引前缀缓存",
 		Key:   "indexed:",
@@ -1185,9 +1282,10 @@ func TestManagerDeleteByPrefixUsesPrefixIndex(t *testing.T) {
 	if err := manager.RefreshByKey(ctx, defaultPhysicalKey("indexed:")); err != nil {
 		t.Fatalf("RefreshByKey(indexed:) error = %v", err)
 	}
-	target := manager.prefixTargetsM[defaultPhysicalKey("indexed:")] // target 表示已注册的前缀目标，用于定位内部索引 key
-	indexKey := manager.prefixIndexKey(target)                       // indexKey 是当前前缀目标维护的 key 索引集合
-	readyKey := manager.prefixIndexReadyKey(target)                  // readyKey 是索引可信标记，存在时 DeleteByPrefix 可走索引快路径
+	// ready 只说明全量重建已完成；快删还要验证 manifest、active 和各分片证据。
+	target := manager.prefixTargetsM[defaultPhysicalKey("indexed:")]
+	indexKey := manager.prefixIndexKey(target)
+	readyKey := manager.prefixIndexReadyKey(target)
 	if exists := client.Exists(ctx, readyKey).Val(); exists != 1 {
 		t.Fatalf("prefix index ready exists = %d, want 1", exists)
 	}
@@ -1211,10 +1309,10 @@ func TestManagerDeleteByPrefixUsesPrefixIndex(t *testing.T) {
 
 // TestManagerDeleteByPrefixFallsBackScanWithoutReadyIndex 验证索引未可信时仍降级全库 SCAN。
 func TestManagerDeleteByPrefixFallsBackScanWithoutReadyIndex(t *testing.T) {
-	ctx := context.Background()                                             // ctx 表示本次降级删除测试的生命周期上下文
-	server := runStandaloneRedis(t)                                         // server 提供内存 Redis，用于写入未被索引覆盖的历史 key
-	client := redis.NewClient(&redis.Options{Addr: server.Addr()})          // client 是 RedisStore 使用的底层客户端
-	store := &deletePatternCountingStore{RedisStore: NewRedisStore(client)} // store 统计 DeletePattern 调用次数，用于确认未就绪索引不会误用
+	ctx := context.Background()
+	server := runStandaloneRedis(t)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	store := &deletePatternCountingStore{RedisStore: NewRedisStore(client)}
 	manager, err := newTestManager(store, []Target{{Index: "fallback", Key: "fallback:", Type: TypeString}})
 	if err != nil {
 		t.Fatalf("newTestManager() error = %v", err)
@@ -1235,19 +1333,20 @@ func TestManagerDeleteByPrefixFallsBackScanWithoutReadyIndex(t *testing.T) {
 
 // TestManagerDeleteByPrefixFallsBackWhenReadyIndexMissing 验证 ready 标记残留但索引集合缺失时会降级 SCAN，避免漏删业务 key。
 func TestManagerDeleteByPrefixFallsBackWhenReadyIndexMissing(t *testing.T) {
-	ctx := context.Background()                                             // ctx 表示本次不可信索引降级测试的生命周期上下文
-	server := runStandaloneRedis(t)                                         // server 提供内存 Redis，用于构造 ready 残留但 index 缺失的状态
-	client := redis.NewClient(&redis.Options{Addr: server.Addr()})          // client 是 RedisStore 使用的底层客户端
-	store := &deletePatternCountingStore{RedisStore: NewRedisStore(client)} // store 统计 DeletePattern 调用次数，用于确认发生降级扫描
+	ctx := context.Background()
+	server := runStandaloneRedis(t)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	store := &deletePatternCountingStore{RedisStore: NewRedisStore(client)}
 	manager, err := newTestManager(store, []Target{{Index: "fallback-missing", Key: "fallback-missing:", Type: TypeString}})
 	if err != nil {
 		t.Fatalf("newTestManager() error = %v", err)
 	}
-	target := manager.prefixTargetsM[defaultPhysicalKey("fallback-missing:")] // target 表示当前前缀目标，用于定位 ready/index 元信息
-	readyKey := manager.prefixIndexReadyKey(target)                           // readyKey 被手动写入，模拟索引集合过期或被驱逐后的残留可信标记
+	target := manager.prefixTargetsM[defaultPhysicalKey("fallback-missing:")]
+	readyKey := manager.prefixIndexReadyKey(target)
 	if err := client.Set(ctx, defaultPhysicalKey("fallback-missing:stale"), "old", 0).Err(); err != nil {
 		t.Fatalf("Set(fallback-missing:stale) error = %v", err)
 	}
+	// 只保留完成标记，模拟索引入口已过期；不能据此跳过旧业务值的扫描。
 	if err := client.Set(ctx, readyKey, "ready", time.Hour).Err(); err != nil {
 		t.Fatalf("Set(%s) error = %v", readyKey, err)
 	}
@@ -1303,9 +1402,9 @@ func TestManagerDeleteByPrefixCanDisableScanFallback(t *testing.T) {
 
 // TestManagerDeleteByKeyKeepsPrefixIndexSuperset 验证精确删除保留安全超集成员，避免旧 owner 误删新索引。
 func TestManagerDeleteByKeyKeepsPrefixIndexSuperset(t *testing.T) {
-	ctx := context.Background()                                    // ctx 表示本次精确删除索引维护测试的生命周期上下文
-	server := runStandaloneRedis(t)                                // server 提供内存 Redis，用于检查索引成员状态
-	client := redis.NewClient(&redis.Options{Addr: server.Addr()}) // client 是 RedisStore 使用的底层客户端
+	ctx := context.Background()
+	server := runStandaloneRedis(t)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
 	manager, err := newTestManager(NewRedisStore(client), []Target{{
 		Index: "remove-index",
 		Title: "删除索引成员缓存",
@@ -1321,8 +1420,8 @@ func TestManagerDeleteByKeyKeepsPrefixIndexSuperset(t *testing.T) {
 	if err := manager.RefreshByKey(ctx, defaultPhysicalKey("remove-index:1")); err != nil {
 		t.Fatalf("RefreshByKey(remove-index:1) error = %v", err)
 	}
-	target := manager.prefixTargetsM[defaultPhysicalKey("remove-index:")] // target 表示当前前缀目标，用于定位内部索引集合
-	indexKey := manager.prefixIndexKey(target)                            // indexKey 是当前前缀目标维护的 key 索引集合
+	target := manager.prefixTargetsM[defaultPhysicalKey("remove-index:")]
+	indexKey := manager.prefixIndexKey(target)
 	if ok := testPrefixIndexContains(ctx, client, indexKey, defaultPhysicalKey("remove-index:1")); !ok {
 		t.Fatalf("index missing remove-index:1 before DeleteByKey")
 	}
@@ -1334,11 +1433,11 @@ func TestManagerDeleteByKeyKeepsPrefixIndexSuperset(t *testing.T) {
 	}
 }
 
-// TestManagerRefreshUsesApplyMutation 验证刷新写回使用合并变更契约，减少删除、写入和索引维护的 Redis 往返。
+// TestManagerRefreshUsesApplyMutation 验证刷新通过 StoreMutation 写入业务值并登记索引。
 func TestManagerRefreshUsesApplyMutation(t *testing.T) {
-	ctx := context.Background()                                    // ctx 表示本次合并写入测试的生命周期上下文
-	server := runStandaloneRedis(t)                                // server 提供内存 Redis，用于验证真实写入结果
-	client := redis.NewClient(&redis.Options{Addr: server.Addr()}) // client 是 RedisStore 使用的底层客户端
+	ctx := context.Background()
+	server := runStandaloneRedis(t)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
 	store := &mutationCountingStore{RedisStore: NewRedisStore(client)}
 	manager, err := newTestManager(store, []Target{{
 		Index: "mutation",
@@ -1361,20 +1460,20 @@ func TestManagerRefreshUsesApplyMutation(t *testing.T) {
 	if got := client.Get(ctx, defaultPhysicalKey("mutation:1")).Val(); got != "ok" {
 		t.Fatalf("mutation:1 value = %q, want ok", got)
 	}
-	target := manager.prefixTargetsM[defaultPhysicalKey("mutation:")] // target 表示当前前缀目标，用于定位索引集合
+	target := manager.prefixTargetsM[defaultPhysicalKey("mutation:")]
 	if ok := testPrefixIndexContains(ctx, client, manager.prefixIndexKey(target), defaultPhysicalKey("mutation:1")); !ok {
 		t.Fatalf("prefix index missing mutation:1 after refresh")
 	}
 }
 
-// TestManagerDefaultKeyPrefix 验证默认业务 key 前缀会隔离真实 Redis 数据，刷新和删除必须使用实际 Redis key。
+// TestManagerDefaultKeyPrefix 验证默认命名空间隔离和物理 key 写删权限。
 func TestManagerDefaultKeyPrefix(t *testing.T) {
 	ctx := context.Background()
 	server := runStandaloneRedis(t)
 	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
-	// physicalKey 是默认前缀生效后的真实 Redis key，用于确认逻辑 key 不会裸写入 Redis。
+	// 裸逻辑 key 应保持不存在，只有物理 key 可以落库。
 	physicalKey := defaultKeyPrefix + "ns:1"
-	// loaderCalls 记录回源次数，用于验证未带前缀的刷新请求不会触发写入。
+	// 被拒绝的逻辑 key 刷新不得进入 Loader。
 	var loaderCalls atomic.Int64
 	manager, err := NewManager(NewRedisStore(client), []Target{
 		{
@@ -1698,13 +1797,14 @@ func TestManagerRejectsPrefixedLogicalTarget(t *testing.T) {
 
 // TestRedisStoreDeletePatternIncremental 验证 DeletePattern 使用小批次 SCAN 与 UNLINK 完成增量删除。
 func TestRedisStoreDeletePatternIncremental(t *testing.T) {
-	ctx := context.Background()                                    // ctx 表示本次 Redis 删除测试的生命周期上下文
-	server := runStandaloneRedis(t)                                // server 提供内存 Redis，用于验证 SCAN 与 UNLINK 行为
-	client := redis.NewClient(&redis.Options{Addr: server.Addr()}) // client 是被 RedisStore 包装的 go-redis 客户端
-	store := NewRedisStore(client, WithUnlinkChunkSize(4))         // store 启用小批次删除，覆盖大 keyspace 增量清理路径
-	keys := make([]string, 0, 25)                                  // keys 记录本次应被 pattern 命中的业务 key，便于最终批量断言
-	for index := 0; index < 25; index++ {                          // index 构造足够多的 key，确保 SCAN 会经历多个批次
-		key := fmt.Sprintf("scan-fast:%02d", index) // key 表示属于待删除前缀的 Redis key
+	ctx := context.Background()
+	server := runStandaloneRedis(t)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	// key 数量超过 SCAN 提示和 UNLINK 分块大小，验证多批删除及相邻前缀保留。
+	store := NewRedisStore(client, WithUnlinkChunkSize(4))
+	keys := make([]string, 0, 25)
+	for index := 0; index < 25; index++ {
+		key := fmt.Sprintf("scan-fast:%02d", index)
 		keys = append(keys, key)
 		if err := client.Set(ctx, key, "value", 0).Err(); err != nil {
 			t.Fatalf("Set(%s) error = %v", key, err)
@@ -1733,21 +1833,25 @@ func TestRedisStoreDeletePatternIncremental(t *testing.T) {
 
 // TestRedisStorePrefixIndexMethods 验证 RedisStore 可按安全超集索引删除真实 key 并保留索引证据。
 func TestRedisStorePrefixIndexMethods(t *testing.T) {
-	ctx := context.Background()                                    // ctx 表示本次索引存储测试的生命周期上下文
-	server := runStandaloneRedis(t)                                // server 提供内存 Redis，用于验证 Set 索引行为
-	client := redis.NewClient(&redis.Options{Addr: server.Addr()}) // client 是 RedisStore 使用的底层客户端
-	store := NewRedisStore(client, WithUnlinkChunkSize(2))         // store 使用小 chunk 覆盖索引删除的分批路径
-	indexKey := "tcm:pidx:test"                                    // indexKey 表示测试使用的前缀索引集合 key
+	ctx := context.Background()
+	server := runStandaloneRedis(t)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	store := NewRedisStore(client, WithUnlinkChunkSize(2))
+	indexKey := "tcm:pidx:test"
+	guards := acquireTestLockGuard(t, store, indexKey)
 	if err := client.MSet(ctx, "indexed-store:1", "one", "indexed-store:2", "two", "indexed-store:keep", "keep").Err(); err != nil {
 		t.Fatalf("MSet indexed-store keys error = %v", err)
 	}
-	if err := store.addPrefixIndexKeys(ctx, indexKey, time.Hour, "indexed-store:1", "indexed-store:2", ""); err != nil {
-		t.Fatalf("AddPrefixIndexKeys() error = %v", err)
+	if err := store.ApplyMutation(ctx, StoreMutation{
+		Guards:   guards,
+		AddIndex: []PrefixIndexMutation{{IndexKey: indexKey, TTL: time.Hour, Keys: []string{"indexed-store:1", "indexed-store:2", ""}}},
+	}); err != nil {
+		t.Fatalf("ApplyMutation(index) error = %v", err)
 	}
-	if err := commitTestPrefixIndex(t, store, indexKey, time.Hour); err != nil {
+	if err := store.commitPrefixIndex(ctx, indexKey, time.Hour, guards); err != nil {
 		t.Fatalf("commitPrefixIndex() error = %v", err)
 	}
-	deleted, err := store.DeletePrefixIndexKeys(ctx, indexKey, 1, acquireTestLockGuard(t, store, "index-delete"))
+	deleted, err := store.DeletePrefixIndexKeys(ctx, indexKey, 1, guards)
 	if err != nil {
 		t.Fatalf("DeletePrefixIndexKeys() error = %v", err)
 	}
@@ -1765,20 +1869,25 @@ func TestRedisStorePrefixIndexMethods(t *testing.T) {
 	}
 }
 
-// TestRedisStoreApplyMutation 验证 RedisStore 能用合并 Pipeline 同时完成删除、写入和索引维护。
+// TestRedisStoreApplyMutation 验证 RedisStore 在共同 guard 下完成删除、写入和索引维护。
 func TestRedisStoreApplyMutation(t *testing.T) {
-	ctx := context.Background()                                    // ctx 表示本次合并变更存储测试的生命周期上下文
-	server := runStandaloneRedis(t)                                // server 提供内存 Redis，用于验证变更结果
-	client := redis.NewClient(&redis.Options{Addr: server.Addr()}) // client 是 RedisStore 使用的底层客户端
+	ctx := context.Background()
+	server := runStandaloneRedis(t)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
 	store := NewRedisStore(client, WithUnlinkChunkSize(2))
-	indexKey := "tcm:pidx:mutation" // indexKey 表示本次测试使用的前缀索引集合 key
+	indexKey := "tcm:pidx:mutation"
+	guards := acquireTestLockGuard(t, store, indexKey)
 	if err := client.MSet(ctx, "mutation:old", "old", "mutation:stale", "stale").Err(); err != nil {
 		t.Fatalf("MSet old keys error = %v", err)
 	}
-	if err := store.addPrefixIndexKeys(ctx, indexKey, time.Hour, "mutation:old", "mutation:stale"); err != nil {
-		t.Fatalf("AddPrefixIndexKeys() error = %v", err)
+	if err := store.ApplyMutation(ctx, StoreMutation{
+		Guards:   guards,
+		AddIndex: []PrefixIndexMutation{{IndexKey: indexKey, TTL: time.Hour, Keys: []string{"mutation:old", "mutation:stale"}}},
+	}); err != nil {
+		t.Fatalf("ApplyMutation(initial index) error = %v", err)
 	}
 	mutation := StoreMutation{
+		Guards:       guards,
 		DeleteKeys:   []string{"mutation:old"},
 		WriteEntries: []Entry{{Key: "mutation:new", Type: TypeString, Value: "new", TTL: time.Hour}},
 		AddIndex:     []PrefixIndexMutation{{IndexKey: indexKey, TTL: time.Hour, Keys: []string{"mutation:new"}}},
@@ -1835,7 +1944,7 @@ func TestRedisStoreApplyMutationPrevalidatesWriteEntries(t *testing.T) {
 		t.Fatalf("Set(prevalidate:old) error = %v", err)
 	}
 	if err := store.addPrefixIndexKeys(ctx, indexKey, time.Hour, "prevalidate:old"); err != nil {
-		t.Fatalf("AddPrefixIndexKeys() error = %v", err)
+		t.Fatalf("seed historical prefix index error = %v", err)
 	}
 	err := store.ApplyMutation(ctx, StoreMutation{
 		DeleteKeys:   []string{"prevalidate:old"},
@@ -1983,10 +2092,9 @@ func TestTablecacheMetaKeysUseClusterHashTags(t *testing.T) {
 	}
 }
 
-// TestPrefixIndexKeysUseCompactNames 验证前缀索引内部 key 使用短命名且不暴露版本口径。
-func TestPrefixIndexKeysUseCompactNames(t *testing.T) {
+// TestPrefixIndexKeysPreserveManifestAndSeparateChildren 验证 manifest 名称不变，带 tag 的子角色保留完整父 key 并显式分隔。
+func TestPrefixIndexKeysPreserveManifestAndSeparateChildren(t *testing.T) {
 	manager := &Manager{}
-	legacyVersionToken := "v" + "2"
 	legacyIndexKeysToken := "index" + ":keys"
 	legacyIndexReadyToken := "index" + ":ready"
 	for _, item := range []struct {
@@ -2000,22 +2108,22 @@ func TestPrefixIndexKeysUseCompactNames(t *testing.T) {
 			name:      "plain",
 			target:    Target{Key: "user:"},
 			indexKey:  "tcm:pidx:user:",
-			readyKey:  "tcm:pidx:ready:user:",
+			readyKey:  "tcm:pidx_ready:user:",
 			activeKey: "tcm:pidx:active:{tcm:pidx:user:}",
 		},
 		{
 			name:      "hash tag",
 			target:    Target{Key: "tc:{all}:user:"},
 			indexKey:  "tcm:pidx:tc:{all}:user:",
-			readyKey:  "tcm:pidx:ready:tc:{all}:user:",
-			activeKey: "tcm:pidx:tc:{all}:user:active",
+			readyKey:  "tcm:pidx_ready:tc:{all}:user:",
+			activeKey: "tcm:pidx:tc:{all}:user::pidx:v2:active",
 		},
 	} {
 		indexKey := manager.prefixIndexKey(item.target)
 		readyKey := manager.prefixIndexReadyKey(item.target)
 		activeKey := prefixIndexActiveKey(indexKey)
 		for label, key := range map[string]string{"index": indexKey, "ready": readyKey, "active": activeKey} {
-			if strings.Contains(key, legacyVersionToken) || strings.Contains(key, legacyIndexKeysToken) || strings.Contains(key, legacyIndexReadyToken) {
+			if strings.Contains(key, legacyIndexKeysToken) || strings.Contains(key, legacyIndexReadyToken) {
 				t.Fatalf("%s %s key = %q, want compact pidx name", item.name, label, key)
 			}
 		}
@@ -2023,11 +2131,11 @@ func TestPrefixIndexKeysUseCompactNames(t *testing.T) {
 			t.Fatalf("%s keys = %q,%q,%q, want %q,%q,%q", item.name, indexKey, readyKey, activeKey, item.indexKey, item.readyKey, item.activeKey)
 		}
 	}
-	if shardKey := prefixIndexShardKey("tcm:pidx:user:", 7); strings.Contains(shardKey, legacyVersionToken) || !strings.HasPrefix(shardKey, "tcm:pidx:") {
+	if shardKey := prefixIndexShardKey("tcm:pidx:user:", 7); !strings.HasPrefix(shardKey, "tcm:pidx:") {
 		t.Fatalf("shard key = %q, want compact pidx shard key", shardKey)
 	}
-	if shardKey := prefixIndexShardKey("tcm:pidx:tc:{all}:user:", 7); shardKey != "tcm:pidx:tc:{all}:user:s:07" {
-		t.Fatalf("tagged shard key = %q, want child key without repeated root", shardKey)
+	if shardKey := prefixIndexShardKey("tcm:pidx:tc:{all}:user:", 7); shardKey != "tcm:pidx:tc:{all}:user::pidx:v2:s:07" {
+		t.Fatalf("tagged shard key = %q, want an unambiguous child of the complete index key", shardKey)
 	}
 }
 
@@ -2116,8 +2224,9 @@ func TestManagerWaitRebuiltByOwnerResultMarker(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newTestManager() error = %v", err)
 	}
-	lockKey := manager.lockKey(defaultPhysicalKey("owner-result"))            // lockKey 表示其它实例仍持有或释放失败的重建锁
-	resultKey := manager.rebuildResultKey(defaultPhysicalKey("owner-result")) // resultKey 表示本轮刷新完成标记，值必须与锁 owner 一致才可信
+	// 保持锁不释放，分别验证其它 owner 和当前 owner 的完成标记。
+	lockKey := manager.lockKey(defaultPhysicalKey("owner-result"))
+	resultKey := manager.rebuildResultKey(defaultPhysicalKey("owner-result"))
 	if err := client.Set(ctx, lockKey, "owner-1", time.Minute).Err(); err != nil {
 		t.Fatalf("Set(lockKey) error = %v", err)
 	}
@@ -2138,10 +2247,13 @@ func TestManagerWaitRebuiltByOwnerResultMarker(t *testing.T) {
 
 // TestManagerWaitRebuildIgnoresStaleKeyAndResultMarker 验证等待其它实例刷新时不会把旧业务 key 或旧完成标记误判为本轮成功。
 func TestManagerWaitRebuildIgnoresStaleKeyAndResultMarker(t *testing.T) {
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(testContext(), 5*time.Second)
+	defer cancel()
 	server := runStandaloneRedis(t)
 	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
 	store := NewRedisStore(client)
+	waiterStore := &lockContentionStore{RedisStore: store, contended: make(chan struct{})}
 	started := make(chan struct{}, 1)
 	release := make(chan struct{})
 	var ownerReleased atomic.Bool
@@ -2153,7 +2265,11 @@ func TestManagerWaitRebuildIgnoresStaleKeyAndResultMarker(t *testing.T) {
 			Type:  TypeString,
 			Loader: func(ctx context.Context, params LoadParams) ([]Entry, error) {
 				started <- struct{}{}
-				<-release
+				select {
+				case <-release:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
 				return nil, errors.Errorf("mock owner refresh failed")
 			},
 		},
@@ -2161,7 +2277,7 @@ func TestManagerWaitRebuildIgnoresStaleKeyAndResultMarker(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newTestManager(manager1) error = %v", err)
 	}
-	manager2, err := newTestManager(store, []Target{
+	manager2, err := newTestManager(waiterStore, []Target{
 		{
 			Index: "stale-wait",
 			Title: "旧值等待缓存",
@@ -2178,6 +2294,7 @@ func TestManagerWaitRebuildIgnoresStaleKeyAndResultMarker(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newTestManager(manager2) error = %v", err)
 	}
+	waiterStore.lockKey = manager1.lockKey(defaultPhysicalKey("stale-wait:1"))
 	if err := client.Set(ctx, defaultPhysicalKey("stale-wait:1"), "old", 0).Err(); err != nil {
 		t.Fatalf("Set(stale-wait:1) error = %v", err)
 	}
@@ -2188,23 +2305,38 @@ func TestManagerWaitRebuildIgnoresStaleKeyAndResultMarker(t *testing.T) {
 	go func() {
 		firstErr <- manager1.RefreshByKey(ctx, defaultPhysicalKey("stale-wait:1"))
 	}()
-	<-started
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("owner did not enter Loader")
+	}
 	secondErr := make(chan error, 1)
 	go func() {
 		secondErr <- manager2.RefreshByKey(ctx, defaultPhysicalKey("stale-wait:1"))
 	}()
+	// waiter 已观察到正在回源的 owner 后才允许其失败，旧值和旧标记都不能替代该 owner 的完成结果。
 	select {
-	case err := <-secondErr:
-		t.Fatalf("second RefreshByKey returned before owner released: %v", err)
-	case <-time.After(30 * time.Millisecond):
+	case <-waiterStore.contended:
+	case <-ctx.Done():
+		t.Fatal("waiter did not observe the in-flight refresh owner")
 	}
 	ownerReleased.Store(true)
 	close(release)
-	if err := <-firstErr; err == nil {
-		t.Fatalf("first RefreshByKey error = nil, want owner loader failure")
+	select {
+	case err := <-firstErr:
+		if err == nil {
+			t.Fatal("first RefreshByKey error = nil, want owner loader failure")
+		}
+	case <-ctx.Done():
+		t.Fatal("failed owner did not return")
 	}
-	if err := <-secondErr; err != nil {
-		t.Fatalf("second RefreshByKey error = %v, want retry success", err)
+	select {
+	case err := <-secondErr:
+		if err != nil {
+			t.Fatalf("second RefreshByKey error = %v, want retry success", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("waiter did not finish its retry")
 	}
 	if got := client.Get(ctx, defaultPhysicalKey("stale-wait:1")).Val(); got != "fresh" {
 		t.Fatalf("stale-wait:1 value = %q, want fresh", got)
@@ -2213,10 +2345,13 @@ func TestManagerWaitRebuildIgnoresStaleKeyAndResultMarker(t *testing.T) {
 
 // TestManagerFieldsWaiterDoesNotAcceptDifferentFieldsMarker 验证不同 fields 局部刷新不会互相复用完成标记。
 func TestManagerFieldsWaiterDoesNotAcceptDifferentFieldsMarker(t *testing.T) {
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(testContext(), 5*time.Second)
+	defer cancel()
 	server := runStandaloneRedis(t)
 	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
 	store := NewRedisStore(client)
+	waiterStore := &lockContentionStore{RedisStore: store, contended: make(chan struct{})}
 	started := make(chan struct{}, 1)
 	release := make(chan struct{})
 	manager1, err := newTestManager(store, []Target{
@@ -2227,7 +2362,11 @@ func TestManagerFieldsWaiterDoesNotAcceptDifferentFieldsMarker(t *testing.T) {
 			Type:  TypeHash,
 			Loader: func(ctx context.Context, params LoadParams) ([]Entry, error) {
 				started <- struct{}{}
-				<-release
+				select {
+				case <-release:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
 				return []Entry{{Key: params.Key, Type: TypeHash, Value: map[string]any{"name": "alpha"}}}, nil
 			},
 		},
@@ -2235,7 +2374,7 @@ func TestManagerFieldsWaiterDoesNotAcceptDifferentFieldsMarker(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newTestManager(manager1) error = %v", err)
 	}
-	manager2, err := newTestManager(store, []Target{
+	manager2, err := newTestManager(waiterStore, []Target{
 		{
 			Index: "fields-wait",
 			Title: "字段等待缓存",
@@ -2249,6 +2388,7 @@ func TestManagerFieldsWaiterDoesNotAcceptDifferentFieldsMarker(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newTestManager(manager2) error = %v", err)
 	}
+	waiterStore.lockKey = manager1.lockKey(defaultPhysicalKey("fields-wait:1"))
 	if err := client.Set(ctx, manager1.rebuildResultKey(defaultPhysicalKey("fields-wait:1")), "old-full", time.Minute).Err(); err != nil {
 		t.Fatalf("Set(old full result marker) error = %v", err)
 	}
@@ -2256,22 +2396,37 @@ func TestManagerFieldsWaiterDoesNotAcceptDifferentFieldsMarker(t *testing.T) {
 	go func() {
 		firstErr <- manager1.RefreshByKey(ctx, defaultPhysicalKey("fields-wait:1"), "name")
 	}()
-	<-started
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("first fields Loader did not start")
+	}
 	secondErr := make(chan error, 1)
 	go func() {
 		secondErr <- manager2.RefreshByKey(ctx, defaultPhysicalKey("fields-wait:1"), "status")
 	}()
+	// 不同 fields 的请求实际竞争同一成员锁后再发布 name 结果，status 仍必须独立回源。
 	select {
-	case err := <-secondErr:
-		t.Fatalf("second fields RefreshByKey returned before owner released: %v", err)
-	case <-time.After(30 * time.Millisecond):
+	case <-waiterStore.contended:
+	case <-ctx.Done():
+		t.Fatal("second fields request did not contend for the first refresh")
 	}
 	close(release)
-	if err := <-firstErr; err != nil {
-		t.Fatalf("first fields RefreshByKey error = %v", err)
+	select {
+	case err := <-firstErr:
+		if err != nil {
+			t.Fatalf("first fields RefreshByKey error = %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("first fields refresh did not finish")
 	}
-	if err := <-secondErr; err != nil {
-		t.Fatalf("second fields RefreshByKey error = %v", err)
+	select {
+	case err := <-secondErr:
+		if err != nil {
+			t.Fatalf("second fields RefreshByKey error = %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("second fields refresh did not finish")
 	}
 	if got := client.HGet(ctx, defaultPhysicalKey("fields-wait:1"), "status").Val(); got != "enabled" {
 		t.Fatalf("fields-wait:1 status = %q, want enabled", got)
@@ -3013,7 +3168,7 @@ func TestManagerLookupMetrics(t *testing.T) {
 	}
 }
 
-// TestManagerLoaderTimeout 验证 Loader 超时配置会终止长时间回源。
+// TestManagerLoaderTimeout 验证遵守 ctx 的 Loader 到期退出，刷新随后释放锁。
 func TestManagerLoaderTimeout(t *testing.T) {
 	ctx := context.Background()
 	server := runStandaloneRedis(t)
@@ -3096,7 +3251,6 @@ func TestNewManagerRejectsFixedPrefixOverlap(t *testing.T) {
 		},
 	}
 	for _, item := range cases {
-		item := item
 		t.Run(item.name, func(t *testing.T) {
 			_, err := newTestManager(NewRedisStore(client), item.targets)
 			if err == nil || !strings.Contains(err.Error(), "重叠") {
@@ -3249,7 +3403,7 @@ func TestManagerConfiguredWaitKeepsFixedStep(t *testing.T) {
 	}
 }
 
-// BenchmarkManagerWaitDelay 衡量默认等待退避计算开销，确保不会成为热点路径负担。
+// BenchmarkManagerWaitDelay 测量退避计算开销，不包含 Redis 轮询等待。
 func BenchmarkManagerWaitDelay(b *testing.B) {
 	server := miniredis.RunT(b)
 	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
@@ -3326,6 +3480,22 @@ func BenchmarkRedisHotPathHelpers(b *testing.B) {
 	})
 }
 
+// lockContentionStore 只通知真实的目标锁竞争失败，不暂停 Redis 返回或改变 Manager 的重试时序。
+type lockContentionStore struct {
+	*RedisStore
+	lockKey   string
+	contended chan struct{}
+	once      sync.Once
+}
+
+func (s *lockContentionStore) AcquireRefreshLock(ctx context.Context, key string, value string, ttl time.Duration) (bool, string, error) {
+	locked, owner, err := s.RedisStore.AcquireRefreshLock(ctx, key, value, ttl)
+	if err == nil && !locked && key == s.lockKey {
+		s.once.Do(func() { close(s.contended) })
+	}
+	return locked, owner, err
+}
+
 // countingStore 统计刷新锁请求次数，用于验证 singleflight 是否拦截本机并发。
 type countingStore struct {
 	Store        // 复用底层 RedisStore 的完整 Store 实现
@@ -3338,16 +3508,23 @@ func (s *countingStore) AcquireRefreshLock(ctx context.Context, key string, valu
 	return s.Store.AcquireRefreshLock(ctx, key, value, ttl)
 }
 
-// lockLostStore 模拟锁续期失败场景。
+// lockLostStore 在 Loader 开始后模拟失锁，避免慢连接让取消发生在回源之前。
 type lockLostStore struct {
 	Store
 	refreshLockCalls atomic.Int64
+	loaderStarted    <-chan struct{}
+	failure          error // failure 为 nil 时模拟 owner 不匹配，其余值模拟 Store 续期错误。
 }
 
-// RefreshLock 首次续期直接返回 owner mismatch，模拟实例在刷新过程中失锁。
+// RefreshLock 等待 Loader 已进入后注入续期结果，测试预算到期也会解除等待。
 func (s *lockLostStore) RefreshLock(ctx context.Context, key string, value string, ttl time.Duration) (bool, error) {
 	s.refreshLockCalls.Add(1)
-	return false, nil
+	select {
+	case <-s.loaderStarted:
+		return false, s.failure
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
 }
 
 // concurrentDeletePatternStore 模拟慢速 pattern 删除存储，用于验证 DeleteByPrefix 的多 pattern 有界并发。
@@ -3355,7 +3532,7 @@ type concurrentDeletePatternStore struct {
 	Store                  // Store 是未使用的嵌入接口，仅用于满足测试中除 DeletePattern 外的 Store 方法集
 	active    atomic.Int64 // active 表示当前正在执行 DeletePattern 的调用数
 	maxActive atomic.Int64 // maxActive 表示测试期间观测到的最大并发 DeletePattern 调用数
-	calls     atomic.Int64 // calls 表示 DeletePattern 总调用次数，应覆盖业务 key 与三类内部元信息 pattern
+	calls     atomic.Int64 // calls 包含业务 key 和五类内部元信息 pattern 的删除调用
 }
 
 // AcquireRefreshLock 模拟原子获取删除互斥锁成功。
@@ -3380,9 +3557,9 @@ func (s *concurrentDeletePatternStore) ApplyMutation(ctx context.Context, mutati
 
 // DeletePattern 记录并发度并模拟一次较慢的 Redis SCAN 删除任务。
 func (s *concurrentDeletePatternStore) DeletePattern(ctx context.Context, pattern string, count int64) (int64, error) {
-	current := s.active.Add(1) // current 是进入当前 pattern 删除后的实时并发数，用于更新峰值
+	current := s.active.Add(1)
 	for {
-		maxActive := s.maxActive.Load() // maxActive 是已记录的并发峰值，CAS 更新可避免并发写竞争
+		maxActive := s.maxActive.Load()
 		if current <= maxActive || s.maxActive.CompareAndSwap(maxActive, current) {
 			break
 		}
@@ -3393,7 +3570,7 @@ func (s *concurrentDeletePatternStore) DeletePattern(ctx context.Context, patter
 	case <-ctx.Done():
 		return 0, errors.Tag(ctx.Err())
 	case <-time.After(30 * time.Millisecond):
-		// 慢速分支用于给其它 pattern goroutine 留出并发进入窗口，避免测试依赖调度偶然性。
+		// 保留短暂重叠窗口以观测并发；实际峰值仍由原子计数断言。
 		return 1, nil
 	}
 }
@@ -3536,15 +3713,15 @@ func (m *recordingMetrics) RecordLockFailed(ctx context.Context, index string) {
 	m.lock.Add(1)
 }
 
-// RecordLoaderError 记录加载器错误次数；测试场景无需额外断言时保留空实现。
+// RecordLoaderError 仅保留 ExtendedMetrics 能力；本记录器不统计 Loader 错误。
 func (m *recordingMetrics) RecordLoaderError(ctx context.Context, index string, err error) {
 }
 
-// RecordEmptyMarkerWrite 记录空值占位写入次数；测试场景无需额外断言时保留空实现。
+// RecordEmptyMarkerWrite 仅保留 ExtendedMetrics 能力；本记录器不统计占位写入。
 func (m *recordingMetrics) RecordEmptyMarkerWrite(ctx context.Context, index string) {
 }
 
-// RecordWaitTimeout 记录等待超时次数；测试场景无需额外断言时保留空实现。
+// RecordWaitTimeout 仅保留 ExtendedMetrics 能力；本记录器不统计等待超时。
 func (m *recordingMetrics) RecordWaitTimeout(ctx context.Context, index string) {
 }
 
@@ -3565,7 +3742,7 @@ func (m *recordingMetrics) RecordRefreshBatch(ctx context.Context, mode string, 
 	m.refreshBatchFailed.Add(int64(failed))
 }
 
-// RecordPrefixDelete 记录前缀删除次数；测试场景无需额外断言时保留空实现。
+// RecordPrefixDelete 仅保留 ExtendedMetrics 能力；本记录器不统计删除量。
 func (m *recordingMetrics) RecordPrefixDelete(ctx context.Context, index string, prefix string, count int64) {
 }
 

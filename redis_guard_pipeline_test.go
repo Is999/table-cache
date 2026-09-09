@@ -3,11 +3,11 @@ package tablecache
 import (
 	"context"
 	stdErrors "errors"
-	"net"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/redis/go-redis/v9"
 )
@@ -19,9 +19,7 @@ type pipelineShapeHook struct {
 }
 
 func (h *pipelineShapeHook) DialHook(next redis.DialHook) redis.DialHook {
-	return func(ctx context.Context, network string, addr string) (net.Conn, error) {
-		return next(ctx, network, addr)
-	}
+	return next
 }
 
 func (h *pipelineShapeHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook { return next }
@@ -39,13 +37,13 @@ func (h *pipelineShapeHook) ProcessPipelineHook(next redis.ProcessPipelineHook) 
 	}
 }
 
-// guardedWritePipeline 返回包含 guarded EVAL 的命令批次。
+// guardedWritePipeline 返回批次副本，调用方读取时不再持有记录锁。
 func (h *pipelineShapeHook) guardedWritePipeline() []string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for _, names := range h.pipelines {
 		if len(names) > 0 && names[0] == "eval" {
-			return append([]string(nil), names...)
+			return slices.Clone(names)
 		}
 	}
 	return nil
@@ -56,6 +54,7 @@ func TestReplacePrefixGuardedPipelineUsesSingleLuaBody(t *testing.T) {
 	ctx := context.Background()
 	server := runStandaloneRedis(t)
 	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
 	shapes := &pipelineShapeHook{}
 	client.AddHook(shapes)
 	store := NewRedisStore(client)
@@ -86,6 +85,7 @@ func TestRedisStoreReplacePrefixRejectsIncrementalEntry(t *testing.T) {
 	ctx := context.Background()
 	server := runStandaloneRedis(t)
 	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
 	store := NewRedisStore(client)
 	prefix := "prefix-incremental:"
 	_, err := store.ReplacePrefix(ctx, PrefixReplaceMutation{
@@ -100,5 +100,51 @@ func TestRedisStoreReplacePrefixRejectsIncrementalEntry(t *testing.T) {
 	}
 	if exists := client.Exists(ctx, prefix+"1").Val(); exists != 0 {
 		t.Fatalf("incremental full entry exists = %d, want 0", exists)
+	}
+}
+
+// TestReplacePrefixGuardedPipelinePreservesLockError 失锁仍拒写，并保留整批失败 key 供调用方诊断。
+func TestReplacePrefixGuardedPipelinePreservesLockError(t *testing.T) {
+	server := runStandaloneRedis(t)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	store := NewRedisStore(client, WithDefaultJitterRatio(0))
+	guards := acquireTestLockGuard(t, store, "pipeline-lock-error")
+	ctx, cancel := context.WithTimeout(testContext(), 5*time.Second)
+	defer cancel()
+	const oldKey, newKey = "pipeline-lock-error:old", "pipeline-lock-error:new"
+	if err := client.Set(ctx, oldKey, "old", time.Hour).Err(); err != nil {
+		t.Fatal(err)
+	}
+	// 旧租约到期后由新 owner 接管；旧调用只验证错误形状，不允许改变业务或新锁。
+	server.FastForward(time.Minute)
+	if locked, _, err := store.AcquireRefreshLock(ctx, guards[0].Key, "new-owner", time.Minute); err != nil || !locked {
+		t.Fatalf("new owner acquired = %t, %v", locked, err)
+	}
+	_, err := store.ReplacePrefix(ctx, PrefixReplaceMutation{
+		Guards: guards, Prefix: "pipeline-lock-error:",
+		Entries: []Entry{
+			{Key: oldKey, Type: TypeString, Value: "late"},
+			{Key: newKey, Type: TypeString, Value: "late"},
+		},
+		DeletePatterns: []string{RedisPrefixPattern("pipeline-lock-error:")},
+	})
+	if !stdErrors.Is(err, ErrRefreshLockLost) {
+		t.Errorf("ReplacePrefix = %v; want ErrRefreshLockLost", err)
+	}
+	var pipelineErr *PipelineExecError
+	if !stdErrors.As(err, &pipelineErr) {
+		t.Errorf("ReplacePrefix lost PipelineExecError metadata: %v", err)
+	} else if pipelineErr.Operation != "guarded_write_batch" || !slices.Equal(pipelineErr.FailedKeys, []string{newKey, oldKey}) {
+		t.Errorf("pipeline diagnostics = %q, %q", pipelineErr.Operation, pipelineErr.FailedKeys)
+	}
+	if value, err := client.Get(ctx, oldKey).Result(); err != nil || value != "old" {
+		t.Errorf("old value = %q, %v; want old, nil", value, err)
+	}
+	if exists, err := client.Exists(ctx, newKey).Result(); err != nil || exists != 0 {
+		t.Errorf("late key exists = %d, %v; want 0, nil", exists, err)
+	}
+	if owner, err := client.Get(ctx, guards[0].Key).Result(); err != nil || owner != "new-owner" {
+		t.Errorf("current owner = %q, %v; want new-owner, nil", owner, err)
 	}
 }

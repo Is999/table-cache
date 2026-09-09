@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -15,25 +16,20 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// clusterIntegrationConfig 表示真实 Redis Cluster 集成测试配置。
+// clusterIntegrationConfig 由环境变量提供种子与地址映射，连接真实 Cluster。
 type clusterIntegrationConfig struct {
-	Addrs    []string          // Addrs 是 Redis Cluster 种子节点地址列表
-	Password string            // Password 是 Redis 认证密码
-	AddrMap  map[string]string // AddrMap 用于把集群返回的容器 hostname 改写为宿主机地址
-	PoolSize int               // PoolSize 是连接池大小
+	Addrs    []string          // 拓扑发现按顺序尝试的种子地址
+	Password string            // 种子及发现节点共用的认证密码
+	AddrMap  map[string]string // 容器 hostname 到宿主机地址的映射；未配置项保持原地址
+	PoolSize int               // 传给 go-redis 的每节点连接池大小，测试默认 20
 }
 
-// singleIntegrationConfig 表示真实单机 Redis 集成测试配置。
+// singleIntegrationConfig 由环境变量选择真实单节点及测试数据库。
 type singleIntegrationConfig struct {
-	Addr     string // Addr 是单机 Redis 地址
-	Password string // Password 是 Redis 认证密码
-	DB       int    // DB 是 Redis DB 编号
-	PoolSize int    // PoolSize 是连接池大小
-}
-
-// clusterSlotsTestClient 表示测试里执行 CLUSTER SLOTS 的最小客户端能力。
-type clusterSlotsTestClient interface {
-	ClusterSlots(ctx context.Context) *redis.ClusterSlotsCmd
+	Addr     string // 为空时跳过真实单节点测试
+	Password string // 直接使用环境变量原值，保留密码中的空白
+	DB       int    // 使用 Atoi 解析结果；环境变量为空时选 DB 0
+	PoolSize int    // 传给 go-redis 的连接池大小，测试默认 20
 }
 
 // integrationClientCloser 表示真实 Redis 测试结束时需要关闭的客户端。
@@ -48,17 +44,8 @@ type integrationCleanupStore interface {
 	deletePattern(ctx context.Context, pattern string, count int64) (int64, error)
 }
 
-// allPrefixIndexShards 返回集成测试清理所需的全部索引分片。
-func allPrefixIndexShards() []int {
-	shards := make([]int, prefixIndexShardCount)
-	for shard := range shards {
-		shards[shard] = shard
-	}
-	return shards
-}
-
-// registerRedisIntegrationCleanup 保证先清理测试 key，再关闭 Redis 客户端，并让清理错误在测试结果中可见。
-func registerRedisIntegrationCleanup(t *testing.T, store integrationCleanupStore, client integrationClientCloser, prefix string) {
+// registerRedisIntegrationCleanup 在关闭客户端前清理本次测试前缀及 Target 索引。
+func registerRedisIntegrationCleanup(t *testing.T, store integrationCleanupStore, client integrationClientCloser, prefix string, targetPrefixes ...string) {
 	t.Helper()
 	t.Cleanup(func() {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -72,23 +59,87 @@ func registerRedisIntegrationCleanup(t *testing.T, store integrationCleanupStore
 				t.Errorf("integration cleanup pattern %q error = %v", pattern, err)
 			}
 		}
-		indexKey := metaKeyRoot + ":pidx:" + prefix
-		readyKey := metaKeyRoot + ":pidx:ready:" + prefix
-		if hasRedisClusterHashTag(prefix) {
-			indexKey = tablecacheMetaKey("pidx", prefix)
-			readyKey = tablecacheMetaKey("pidx:ready", prefix)
-		}
-		indexKeys := []string{indexKey, prefixIndexActiveKey(indexKey), readyKey}
-		for _, shard := range allPrefixIndexShards() {
-			indexKeys = append(indexKeys, prefixIndexShardKey(indexKey, shard))
-		}
-		if err := store.deleteKeys(cleanupCtx, indexKeys...); err != nil {
-			t.Errorf("integration cleanup prefix index error = %v", err)
+		// 摘要分片不含测试前缀，须按每个 Target 派生，不能依赖上面的 SCAN。
+		for _, targetPrefix := range append([]string{prefix}, targetPrefixes...) {
+			indexKey := metaKeyRoot + ":pidx:" + targetPrefix
+			readyKey := metaKeyRoot + ":pidx_ready:" + targetPrefix
+			if hasRedisClusterHashTag(targetPrefix) {
+				indexKey = tablecacheMetaKey("pidx", targetPrefix)
+				readyKey = tablecacheMetaKey("pidx_ready", targetPrefix)
+			}
+			indexKeys := []string{indexKey, prefixIndexActiveKey(indexKey), readyKey}
+			for shard := range prefixIndexShardCount {
+				indexKeys = append(indexKeys, prefixIndexShardKey(indexKey, shard))
+			}
+			if err := store.deleteKeys(cleanupCtx, indexKeys...); err != nil {
+				t.Errorf("integration cleanup target %q index error = %v", targetPrefix, err)
+			}
 		}
 		if err := client.Close(); err != nil {
 			t.Errorf("integration redis close error = %v", err)
 		}
 	})
+}
+
+// 子 Target 的摘要分片不含测试前缀，清理必须显式派生这些 key，且不能影响其它索引。
+func TestRedisIntegrationCleanupRemovesTargetShards(t *testing.T) {
+	server := runStandaloneRedis(t)
+	inspector := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { _ = inspector.Close() })
+	prefix := fmt.Sprintf("itc:cleanup:%d:", time.Now().UnixNano())
+	targetPrefix := prefix + "managed:"
+	outsideKey := "outside:row"
+	outsideShard := prefixIndexShardKey("tcm:pidx:outside:", prefixIndexMemberShard(outsideKey))
+	if err := inspector.Set(testContext(), outsideKey, "untouched", 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := inspector.ZAdd(testContext(), outsideShard, redis.Z{Score: 1, Member: outsideKey}).Err(); err != nil {
+		t.Fatal(err)
+	}
+	var client *redis.Client
+	t.Run("integration", func(t *testing.T) {
+		client = redis.NewClient(&redis.Options{Addr: server.Addr()})
+		store := NewRedisStore(client, WithDefaultJitterRatio(0))
+		registerRedisIntegrationCleanup(t, store, client, prefix, targetPrefix)
+		manager, err := NewManager(store, []Target{{
+			Index: "cleanup", Key: "managed:", Type: TypeString,
+			Loader: func(_ context.Context, params LoadParams) ([]Entry, error) {
+				return []Entry{
+					{Key: params.Key + "one", Type: TypeString, Value: "one"},
+					{Key: params.Key + "two", Type: TypeString, Value: "two"},
+				}, nil
+			},
+		}}, WithKeyPrefix(prefix))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := manager.RefreshByKey(testContext(), targetPrefix); err != nil {
+			t.Fatal(err)
+		}
+		indexKey := manager.prefixIndexKey(manager.prefixTargetsM[targetPrefix])
+		shardKey := prefixIndexShardKey(indexKey, prefixIndexMemberShard(targetPrefix+"one"))
+		if exists, err := client.Exists(testContext(), shardKey).Result(); err != nil || exists != 1 {
+			t.Fatalf("target shard was not created: exists=%d, error=%v", exists, err)
+		}
+	})
+
+	// 子测试返回时 cleanup 已完成；另一个连接核对状态，避免通过关闭连接掩盖残留数据。
+	keys := server.Keys()
+	wantKeys := []string{outsideKey, outsideShard}
+	slices.Sort(keys)
+	slices.Sort(wantKeys)
+	if !slices.Equal(keys, wantKeys) {
+		t.Errorf("keys after cleanup = %q, want only %q", keys, wantKeys)
+	}
+	if value, err := inspector.Get(testContext(), outsideKey).Result(); err != nil || value != "untouched" {
+		t.Errorf("outside value = %q, error=%v", value, err)
+	}
+	if score, err := inspector.ZScore(testContext(), outsideShard, outsideKey).Result(); err != nil || score != 1 {
+		t.Errorf("outside shard score = %v, error=%v", score, err)
+	}
+	if err := client.Ping(testContext()).Err(); !errors.Is(err, redis.ErrClosed) {
+		t.Errorf("integration client error = %v, want redis.ErrClosed", err)
+	}
 }
 
 // TestRedisSingleIntegration 验证真实单机 Redis 环境下的关键缓存能力。
@@ -111,7 +162,7 @@ func TestRedisSingleIntegration(t *testing.T) {
 	}
 	store := NewRedisStore(client)
 	prefix := fmt.Sprintf("itc:single:%d:", time.Now().UnixNano())
-	registerRedisIntegrationCleanup(t, store, client, prefix)
+	registerRedisIntegrationCleanup(t, store, client, prefix, prefix+"managed:")
 
 	t.Run("store write and pattern delete", func(t *testing.T) {
 		err := store.writeBatch(ctx, []Entry{
@@ -185,7 +236,7 @@ func TestRedisClusterIntegration(t *testing.T) {
 	}
 	store := NewRedisStore(client)
 	prefix := fmt.Sprintf("itc:cluster:%d:", time.Now().UnixNano())
-	registerRedisIntegrationCleanup(t, store, client, prefix)
+	registerRedisIntegrationCleanup(t, store, client, prefix, prefix+"fields:", prefix+"{indexed}:", prefix+"managed:")
 
 	t.Run("ping and slots", func(t *testing.T) {
 		if err := client.Ping(ctx).Err(); err != nil {
@@ -339,9 +390,10 @@ func TestRedisClusterIntegration(t *testing.T) {
 		if err := manager.RefreshByKey(ctx, indexedPrefix); err != nil {
 			t.Fatalf("RefreshByKey(prefix) error = %v", err)
 		}
-		target := manager.prefixTargetsM[indexedPrefix] // target 表示当前集群集成测试的前缀目标，用于定位内部索引可信标记
+		// 全量刷新完成后应发布 ready；删除业务成员仍保留 ready 和索引安全超集。
+		target := manager.prefixTargetsM[indexedPrefix]
 		indexKey := manager.prefixIndexKey(target)
-		readyKey := manager.prefixIndexReadyKey(target) // readyKey 存在说明索引已覆盖一次完整全量刷新，DeleteByPrefix 会走索引快路径
+		readyKey := manager.prefixIndexReadyKey(target)
 		exists, err := client.Exists(ctx, readyKey).Result()
 		if err != nil {
 			t.Fatalf("Exists(%s) error = %v", readyKey, err)
@@ -422,7 +474,7 @@ func TestRedisClusterIntegration(t *testing.T) {
 	})
 }
 
-// loadSingleIntegrationConfig 读取真实单机 Redis 集成测试配置。
+// loadSingleIntegrationConfig 仅在配置地址时启用真实单节点测试。
 func loadSingleIntegrationConfig() (singleIntegrationConfig, bool) {
 	addr := strings.TrimSpace(os.Getenv("TABLECACHE_REDIS_SINGLE_ADDR"))
 	if addr == "" {
@@ -437,7 +489,7 @@ func loadSingleIntegrationConfig() (singleIntegrationConfig, bool) {
 	}, true
 }
 
-// loadClusterIntegrationConfig 读取真实 Redis Cluster 集成测试配置。
+// loadClusterIntegrationConfig 仅在至少配置一个种子时启用真实 Cluster 测试。
 func loadClusterIntegrationConfig() (clusterIntegrationConfig, bool) {
 	addrsText := strings.TrimSpace(os.Getenv("TABLECACHE_REDIS_CLUSTER_ADDRS"))
 	if addrsText == "" {
@@ -469,8 +521,7 @@ func newClusterIntegrationClient(ctx context.Context, config clusterIntegrationC
 	return client, nil
 }
 
-// loadRewrittenClusterSlots 从可访问的种子节点读取槽位信息，并按 addr_map 改写容器 hostname。
-// Redis 7 及以上优先使用 ClusterShards；Redis 6.2 使用 ClusterSlots。
+// loadRewrittenClusterSlots 从首个可访问种子取得拓扑，并改写宿主机不可达的容器地址。
 func loadRewrittenClusterSlots(ctx context.Context, config clusterIntegrationConfig) ([]redis.ClusterSlot, error) {
 	var lastErr error
 	for _, addr := range config.Addrs {
@@ -501,7 +552,8 @@ func loadClusterTopologySlotsForTest(ctx context.Context, seedClient *redis.Clie
 	if !isClusterShardsUnsupportedForTest(err) {
 		return nil, errors.Tag(err)
 	}
-	slots, err := loadClusterSlotsForTest(ctx, seedClient)
+	// 仅在服务器不支持 SHARDS 时回退 SLOTS，连接或鉴权错误不能掩盖。
+	slots, err := seedClient.ClusterSlots(ctx).Result()
 	if err != nil {
 		return nil, errors.Tag(err)
 	}
@@ -511,12 +563,6 @@ func loadClusterTopologySlotsForTest(ctx context.Context, seedClient *redis.Clie
 		}
 	}
 	return slots, nil
-}
-
-// loadClusterSlotsForTest 通过 ClusterSlots 命令读取槽位信息。
-func loadClusterSlotsForTest(ctx context.Context, client clusterSlotsTestClient) ([]redis.ClusterSlot, error) {
-	slots, err := client.ClusterSlots(ctx).Result()
-	return slots, errors.Tag(err)
 }
 
 // clusterShardsToSlotsForTest 把 Redis 7 的 ClusterShards 结果转换成 ClusterSlots 回调需要的结构。
@@ -540,6 +586,7 @@ func clusterShardsToSlotsForTest(shards []redis.ClusterShard, addrMap map[string
 				replicas = append(replicas, clusterNode)
 			}
 		}
+		// ClusterSlots 要求首节点是 master，否则客户端会把主库请求路由给副本。
 		nodes := append(masters, replicas...)
 		if len(nodes) == 0 {
 			continue

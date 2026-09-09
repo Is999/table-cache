@@ -47,7 +47,7 @@ func (s *notifyAcquireStore) AcquireRefreshLock(ctx context.Context, key string,
 	return s.RedisStore.AcquireRefreshLock(ctx, key, value, ttl)
 }
 
-// neverOwnedStore 模拟 owner 持续轮换且方法忽略 ctx 的自定义 Store。
+// neverOwnedStore 模拟始终无法获锁且方法忽略 ctx 的自定义 Store。
 type neverOwnedStore struct{}
 
 // AcquireRefreshLock 始终返回竞争失败。
@@ -55,13 +55,13 @@ func (*neverOwnedStore) AcquireRefreshLock(context.Context, string, string, time
 	return false, "other-owner", nil
 }
 
-// ApplyMutation 实现 Store 变更契约。
+// ApplyMutation 不产生副作用，预算用例只观察始终未获锁的路径。
 func (*neverOwnedStore) ApplyMutation(context.Context, StoreMutation) error { return nil }
 
-// Exists 实现 Store 存在性契约。
+// Exists 将元信息视为缺失，使等待者继续尝试获锁。
 func (*neverOwnedStore) Exists(context.Context, string) (bool, error) { return false, nil }
 
-// ExistsMulti 实现 Store 批量存在性契约。
+// ExistsMulti 不提供完成证据，使批量轮询继续等待。
 func (*neverOwnedStore) ExistsMulti(context.Context, ...string) (map[string]bool, error) {
 	return map[string]bool{}, nil
 }
@@ -71,12 +71,12 @@ func (*neverOwnedStore) Read(context.Context, string, CacheType) (any, error) {
 	return nil, ErrCacheMiss
 }
 
-// RefreshLock 实现 Store 续期契约。
+// RefreshLock 不授予租约，保持测试始终未获锁的前提。
 func (*neverOwnedStore) RefreshLock(context.Context, string, string, time.Duration) (bool, error) {
 	return false, nil
 }
 
-// ReleaseLock 实现 Store 释放契约。
+// ReleaseLock 不产生副作用，替身没有可释放的锁。
 func (*neverOwnedStore) ReleaseLock(context.Context, string, string) (bool, error) {
 	return false, nil
 }
@@ -121,11 +121,12 @@ func (h *roundTripCountingHook) ProcessHook(next redis.ProcessHook) redis.Proces
 	}
 }
 
-// ProcessPipelineHook 统计一次 Pipeline 网络批次。
+// ProcessPipelineHook 同时观测网络批次和命令峰值，检查拆批是否有界。
 func (h *roundTripCountingHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
 	return func(ctx context.Context, cmds []redis.Cmder) error {
 		h.roundTrips.Add(1)
 		count := int64(len(cmds))
+		// 多个请求可能并发上报，较小批次不能覆盖已观测到的峰值。
 		for current := h.maxCommands.Load(); count > current && !h.maxCommands.CompareAndSwap(current, count); current = h.maxCommands.Load() {
 		}
 		return next(ctx, cmds)
@@ -351,6 +352,7 @@ func TestManagerLoadThroughClosesFastOwnerWindow(t *testing.T) {
 				result, err := managerB.GetOrRefresh(context.Background(), key, &value)
 				responseB <- lookupResponse{result: result, err: err}
 			}()
+			// B 已读到 miss 但尚未抢锁，先让 A 发布完成结果再释放 B。
 			<-storeB.started
 			close(releaseLoader)
 			first := <-responseA
@@ -447,7 +449,7 @@ func TestDistributedScheduledAndLoadThroughScopesStayIsolated(t *testing.T) {
 	}
 }
 
-// TestRefreshOperationHasTotalBudget 验证 IgnoreCancel 下 owner 持续轮换也会受内部总预算终止。
+// TestRefreshOperationHasTotalBudget 验证 IgnoreCancel 下持续锁竞争仍受内部总预算终止。
 func TestRefreshOperationHasTotalBudget(t *testing.T) {
 	manager, err := NewManager(&neverOwnedStore{}, []Target{{
 		Index: "total-budget", Key: "total-budget", Type: TypeString,
