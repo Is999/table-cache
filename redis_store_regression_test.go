@@ -1295,7 +1295,7 @@ func TestRedisStoreRejectsUnsafePrefixArguments(t *testing.T) {
 	}
 }
 
-// TestRedisStoreDeletePatternTopology 验证master/shard能力会遍历全部节点，未知Cluster wrapper显式失败。
+// TestRedisStoreDeletePatternTopology 验证多节点遍历，以及单节点装饰器误连 Cluster 时的失败策略。
 func TestRedisStoreDeletePatternTopology(t *testing.T) {
 	ctx := context.Background()
 	t.Run("master wrapper", func(t *testing.T) {
@@ -1309,7 +1309,11 @@ func TestRedisStoreDeletePatternTopology(t *testing.T) {
 				t.Fatalf("Set(master %d) error = %v", index, err)
 			}
 		}
-		wrapper := &testMasterScanner{UniversalClient: clients[0], masters: clients}
+		wrapper := &testMasterScanner{
+			UniversalClient: clients[0],
+			masters:         clients,
+			clusterOptions:  &redis.ClusterOptions{},
+		}
 		deleted, err := NewRedisStore(wrapper).deletePattern(ctx, RedisPrefixPattern("topology:master:"), 1)
 		if err != nil || deleted != 2 {
 			t.Fatalf("DeletePattern(master wrapper) = %d,%v, want 2,nil", deleted, err)
@@ -1338,7 +1342,7 @@ func TestRedisStoreDeletePatternTopology(t *testing.T) {
 		}
 	})
 
-	t.Run("unknown cluster wrapper", func(t *testing.T) {
+	t.Run("single wrapper connected to cluster", func(t *testing.T) {
 		server := runStandaloneRedis(t)
 		client := redis.NewClient(&redis.Options{Addr: server.Addr()})
 		wrapper := &testClusterInfoClient{UniversalClient: client}
@@ -1419,10 +1423,16 @@ type redisBeforeHook struct {
 	fired  atomic.Bool
 }
 
-// testMasterScanner 用独立单节点模拟多 master 枚举，不提供 Cluster 路由能力。
+// testMasterScanner 用独立单节点模拟多 master 枚举，路由配置仅供构造校验读取。
 type testMasterScanner struct {
 	redis.UniversalClient
-	masters []*redis.Client
+	masters        []*redis.Client
+	clusterOptions *redis.ClusterOptions // clusterOptions 模拟装饰器只读暴露的主节点路由配置
+}
+
+// Options 暴露测试装饰器的 Cluster 路由配置，保持与生产校验入口一致。
+func (s *testMasterScanner) Options() *redis.ClusterOptions {
+	return s.clusterOptions
 }
 
 func (s *testMasterScanner) ForEachMaster(ctx context.Context, visit func(context.Context, *redis.Client) error) error {
@@ -1434,12 +1444,21 @@ func (s *testMasterScanner) ForEachMaster(ctx context.Context, visit func(contex
 	return nil
 }
 
-// testClusterInfoClient 仅替换拓扑探测回复，核对未知拓扑及探测失败的处理与缓存策略。
+// testClusterInfoClient 保留单节点 Options，并替换拓扑探测回复以核对缓存和失败策略。
 type testClusterInfoClient struct {
 	redis.UniversalClient
 	clusterInfoCalls atomic.Int64 // 通过探测次数区分成功缓存和失败后重探
 	clusterInfo      string       // 空值生成标准 Cluster 响应，非空值替换整个探测结果
 	clusterInfoErr   error        // 非空时优先返回故障，不生成拓扑回复
+}
+
+// Options 透出底层单节点配置，通过构造校验后保留测试指定的 CLUSTER INFO 分支。
+func (c *testClusterInfoClient) Options() *redis.Options {
+	client, ok := c.UniversalClient.(*redis.Client)
+	if !ok {
+		return nil
+	}
+	return client.Options()
 }
 
 func (c *testClusterInfoClient) ClusterInfo(ctx context.Context) *redis.StringCmd {

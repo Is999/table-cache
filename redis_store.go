@@ -206,6 +206,16 @@ type preparedEntry struct {
 	zValues     []redis.Z      // 已检查有限分数；重复成员交给 Redis 覆盖
 }
 
+// redisClusterOptionsProvider 让 Cluster 装饰器暴露底层路由配置，构造校验据此拒绝副本读。
+type redisClusterOptionsProvider interface {
+	Options() *redis.ClusterOptions
+}
+
+// redisClientOptionsProvider 让单节点和哨兵装饰器暴露可审计的底层配置。
+type redisClientOptionsProvider interface {
+	Options() *redis.Options
+}
+
 // uniqueSortedKeys 原地排序去重；调用方须拥有切片，返回值复用其底层数组。
 func uniqueSortedKeys(keys []string) []string {
 	if len(keys) == 0 {
@@ -248,7 +258,7 @@ func NewRedisStore(client redis.UniversalClient, opts ...RedisStoreOption) *Redi
 	return store
 }
 
-// validate 检查配置与已知客户端类型，不探测连接；Cluster 禁止副本读以免读到旧锁和旧值。
+// validate 拒绝无法审计的客户端配置，不探测连接；Cluster 禁止副本读以免读到旧锁和旧值。
 func (s *RedisStore) validate() error {
 	if s == nil || isNilInterface(s.client) {
 		return errors.Errorf("Redis客户端未初始化")
@@ -256,10 +266,25 @@ func (s *RedisStore) validate() error {
 	if s.isRingTopology() {
 		return errors.Wrapf(ErrRedisTopologyUnsupported, "Redis Ring故障重映射可能复活旧值，table-cache拒绝使用")
 	}
-	if cluster, ok := s.client.(*redis.ClusterClient); ok {
-		options := cluster.Options()
-		if options != nil && (options.ReadOnly || options.RouteByLatency || options.RouteRandomly) {
+	if s.knownDistributedClient() {
+		provider, ok := s.client.(redisClusterOptionsProvider)
+		if !ok {
+			return errors.Wrapf(ErrRedisTopologyUnsupported, "Redis Cluster装饰器必须暴露Options路由配置")
+		}
+		options := provider.Options()
+		if options == nil {
+			return errors.Wrapf(ErrRedisTopologyUnsupported, "Redis Cluster路由配置不能为空")
+		}
+		if options.ReadOnly || options.RouteByLatency || options.RouteRandomly {
 			return errors.Errorf("Redis Cluster必须关闭副本读路由，确保锁、marker与业务值读取主节点")
+		}
+	} else {
+		provider, ok := s.client.(redisClientOptionsProvider)
+		if !ok {
+			return errors.Wrapf(ErrRedisTopologyUnsupported, "Redis客户端装饰器必须暴露可识别的Options拓扑配置")
+		}
+		if provider.Options() == nil {
+			return errors.Wrapf(ErrRedisTopologyUnsupported, "Redis单节点路由配置不能为空")
 		}
 	}
 	if s.configErr != nil {

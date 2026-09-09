@@ -29,7 +29,7 @@ func BenchmarkRedisPrefixIndexGroups(b *testing.B) {
 	client.AddHook(prefixIndexBenchmarkHook{})
 	b.Cleanup(func() { _ = client.Close() })
 	// 复用现有 master 能力装饰器，使基准执行与 Cluster 相同的本地 key 校验。
-	store := NewRedisStore(&testMasterScanner{UniversalClient: client})
+	store := NewRedisStore(&testMasterScanner{UniversalClient: client, clusterOptions: &redis.ClusterOptions{}})
 	for _, members := range []int{1, 257} {
 		for _, guarded := range []bool{false, true} {
 			b.Run(fmt.Sprintf("members=%d/guarded=%t", members, guarded), func(b *testing.B) {

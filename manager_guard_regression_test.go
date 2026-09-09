@@ -21,7 +21,7 @@ type delayedBusinessMutationStore struct {
 	once    atomic.Bool
 }
 
-// opaqueRedisClient 隐藏底层拓扑类型，验证前缀操作按未知拓扑 fail-closed。
+// opaqueRedisClient 隐藏底层拓扑类型，验证构造校验按未知拓扑 fail-closed。
 type opaqueRedisClient struct{ redis.UniversalClient }
 
 // ApplyMutation 只阻塞目标业务 Entry，不干扰刷新开始时的结果 marker 清理。
@@ -360,11 +360,12 @@ func TestPrefixSingleLoaderCannotWriteSiblingKey(t *testing.T) {
 	}
 }
 
-// TestUnknownTopologyTaggedPrefixFailsBeforeLoader 验证未知 wrapper 即使带 tag 也不会先写后报拓扑错误。
-func TestUnknownTopologyTaggedPrefixFailsBeforeLoader(t *testing.T) {
-	ctx := context.Background()
+// TestUnknownTopologyFailsAtConstruction 验证不透明客户端在注册目标和执行 Loader 前拒绝。
+func TestUnknownTopologyFailsAtConstruction(t *testing.T) {
 	server := runStandaloneRedis(t)
-	client := &opaqueRedisClient{UniversalClient: redis.NewClient(&redis.Options{Addr: server.Addr()})}
+	underlying := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { _ = underlying.Close() })
+	client := &opaqueRedisClient{UniversalClient: underlying}
 	var loads atomic.Int64
 	manager, err := newTestManager(NewRedisStore(client), []Target{{
 		Index: "opaque", Key: "opaque:{tenant}:", Type: TypeString,
@@ -373,18 +374,14 @@ func TestUnknownTopologyTaggedPrefixFailsBeforeLoader(t *testing.T) {
 			return []Entry{{Key: params.Target.Key + "1", Type: TypeString, Value: "bad"}}, nil
 		},
 	}})
-	if err != nil {
-		t.Fatalf("newTestManager() error = %v", err)
+	if !stdErrors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("newTestManager() error = %v, want ErrInvalidConfig", err)
 	}
-	prefix := defaultPhysicalKey("opaque:{tenant}:")
-	if err := manager.RefreshByKey(ctx, prefix); !stdErrors.Is(err, ErrRedisTopologyUnsupported) {
-		t.Fatalf("RefreshByKey(full) error = %v, want ErrRedisTopologyUnsupported", err)
+	if manager != nil {
+		t.Fatal("newTestManager() returned a manager for opaque topology")
 	}
 	if loads.Load() != 0 {
 		t.Fatalf("loader calls = %d, want 0", loads.Load())
-	}
-	if err := manager.DeleteByPrefix(ctx, prefix); !stdErrors.Is(err, ErrRedisTopologyUnsupported) {
-		t.Fatalf("DeleteByPrefix() error = %v, want ErrRedisTopologyUnsupported", err)
 	}
 }
 

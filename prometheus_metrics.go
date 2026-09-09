@@ -182,7 +182,7 @@ func NewPrometheusMetrics(opts ...PrometheusMetricsOption) (*PrometheusMetrics, 
 		return nil, errors.Tag(err)
 	}
 	metrics.prefixWaitTotal, err = registerCounterVec(config,
-		"prefix_wait_total", "tablecache prefix full refresh wait total count",
+		"prefix_wait_total", "tablecache prefix commit lock wait total count",
 		"index",
 	)
 	if err != nil {

@@ -212,7 +212,7 @@ _ = response
 - Loader 默认超时为 30 秒，可用 `WithLoaderTimeout` 或 `Target.LoaderTimeout` 调整；`0` 表示沿用上级默认值，负数或超过 24 小时会在启动期返回 `ErrInvalidConfig`。
 - Loader 超时包围槽位等待和 Loader 本身。主刷新路径的锁等待、代际采样和业务提交受单轮预算约束；完成标记发布与释放锁各自使用独立的 500ms 预算。
 - 存活 waiter 因其它调用方取消而重新加入 flight 时会开始新一轮预算；遵从调用方取消时，整个调用的等待上限仍应由调用方 deadline 约束。`RebuildContextIgnoreCancel` 会移除调用方取消与期限，但每轮刷新和最终回读仍保留内部期限。
-- Loader 返回时再次检查其上下文：已超时或取消的成功结果、`ErrNotFound` 均不得写回或清除旧缓存；其它回源错误保留原错误，便于定位数据源故障。
+- Loader 返回时再次检查其上下文：已超时或取消的成功结果、`ErrNotFound` 均不得写回或清除旧缓存；处理回源结果时，刷新上下文已失效则优先取消或失锁原因，否则保留其它回源错误。
 - Loader 及其 DB/RPC 调用必须透传并响应 `ctx`；Go context 不能强制终止忽略取消信号的业务函数，违反该约定仍会长期占用 goroutine 和刷新锁。
 - 刷新锁 TTL 至少 30ms，显式续期间隔至少 10ms；显式等待步长至少 1ms、最多 100000 次且总窗口不超过 24 小时。
 - 单个 Manager 默认最多同时执行 32 个 Loader，可用 `WithLoaderConcurrency` 调整；Loader、批量刷新和批量读穿并发硬上限均为 256，并按实际任务数分配并发槽。
@@ -294,11 +294,13 @@ store := tablecache.NewRedisStore(client)
 
 如果 Redis Cluster 返回的是容器 hostname，需要在业务 Redis 客户端层处理地址改写；真实集成测试可参考 `redis_cluster_integration_test.go` 的 `TABLECACHE_REDIS_ADDR_MAP`。Redis 6.2 不支持 `CLUSTER SHARDS` 时，示例会回退到 `CLUSTER SLOTS`。
 
-`RedisStore` 接受 `redis.UniversalClient`，但生产支持范围只包括单节点、哨兵当前主节点和 Cluster master 路由：
+`RedisStore` 接受 `redis.UniversalClient`，但生产支持范围只包括可审计配置的单节点、哨兵当前主节点和 Cluster master 路由：
 
-- 单节点和哨兵客户端按当前主节点执行。
+- 单节点和哨兵客户端及装饰器须真实透出 `Options() *redis.Options`，Cluster 客户端及装饰器须真实透出 `Options() *redis.ClusterOptions`；完全隐藏底层配置或返回 nil 会被 `ValidateTablecacheStore` 拒绝，并使 `NewManager` 构造失败。
+- 这是客户端装饰器的输入约束收紧；已有仅嵌入 `redis.UniversalClient` 的装饰器须在升级前透出底层 `Options`，或直接传入具体客户端。
+- 哨兵须使用 `redis.NewFailoverClient` 并保持 `ReplicaOnly=false`；返回的 `*redis.Client` 无法回溯该选项，调用方须在创建客户端时保证主节点路由。
 - Cluster 普通无固定 hash tag 的前缀全量刷新和 `DeleteByPrefix` 始终 fail-fast；即使客户端能遍历全部节点，也不会放宽原子提交边界。
-- Cluster 带固定 hash tag 的前缀允许执行，但全部相关 key 集中在同一个 slot；需要 SCAN 对账时，wrapper 仍须暴露可靠的 `ForEachMaster` 能力。
+- Cluster 固定 hash tag 的成员刷新只需安全的 `Options`，并继续参与前缀锁、代际和索引；全量刷新、`DeleteByPrefix` 和 SCAN 对账还须暴露可靠的 `ForEachMaster`，缺失时在副作用前拒绝。
 - Cluster 的 `ReadOnly`、`RouteByLatency`、`RouteRandomly` 必须全部为 `false`。锁、marker、代际和业务值必须从 master 读取；副本延迟会破坏写后读与击穿判断，构造校验会直接拒绝这三种配置。
 - `redis.NewClient` 若实际连接到 Cluster seed，会在任何前缀 Loader、SCAN 或写入前拒绝，必须改用 `redis.NewClusterClient`，避免只处理一个 master。
 - 单节点/哨兵客户端首次执行前缀操作会通过 `CLUSTER INFO` 确认拓扑并缓存结果；ACL、网络错误或无法识别的响应都会 fail-close，生产账号需允许该探测命令。
@@ -452,6 +454,8 @@ Redis key 可以包含非 UTF-8 字节；这类目标若需要指标，应显式
 
 在同一 Registerer 中重复构造时，复用已有指标及直方图桶。已有向量的标签定义和顺序必须一致，且不能通过 `CurryWith` 预先固定标签；否则构造器返回 `ErrInvalidConfig`，避免按位置记录时标签错配或数量不符。此检查只在构造期执行，不创建探测样本。
 
+`prefix_wait_total` 的 HELP 已按实际锁阶段修正；升级须使用新 Registry（通常随进程替换建立），不能在保留旧 HELP 描述符的同一 Registry 中替换。
+
 指标按项注册，构造失败不会回滚此前已注册的项。在同一 Registerer 上重试可能复用这些指标；需要隔离失败重试时，应使用独立 Registry，失败后另建 Registry 重试。
 
 | 指标 | 说明 |
@@ -462,7 +466,7 @@ Redis key 可以包含非 UTF-8 字节；这类目标若需要指标，应显式
 | `loader_error_total` | Loader 回源错误次数。 |
 | `empty_marker_write_total` | 空值占位写入次数。 |
 | `wait_timeout_total` | 等待其它实例重建超时次数。 |
-| `prefix_wait_total` / `prefix_retry_total` | 单 key 仅在 Redis 提交阶段等待前缀提交锁，以及因全量代际推进而重试的次数；Loader 本身不被前缀提交锁串行化。 |
+| `prefix_wait_total` / `prefix_retry_total` | 单 key 在代际采样、业务提交或复用结果发布时等待前缀提交锁，以及因全量代际推进而重试的次数；Loader 在锁外执行。 |
 | `prefix_delete_total` / `prefix_delete_keys_total` | 前缀清理完成次数及实际删除 key 数，包含全量刷新对账；成功降级时合计索引与 SCAN 删除量。已不存在的 key、未完成清理的部分删除量不计；后续刷新失败不撤回已上报计数。 |
 | `lookup_state_total` | 每次逻辑读取只记录一个最终状态：hit、miss、empty；miss 后回源成功不会再同时计一次 miss。 |
 | `lookup_refresh_triggered_total` | miss 后参与刷新流程的调用数，包含等待和复用其它请求结果，不能作为 Loader 执行次数。 |
@@ -484,7 +488,7 @@ component=tablecache event="prefix_wait" index="user" key="sha1:7f7f...:len:8"
 | --- | --- |
 | `lock_lost` | 刷新过程中锁丢失，写回被中止。 |
 | `lock_renew_failed` | 锁续期失败。 |
-| `prefix_wait` | 单 key 已完成 Loader，正在等待同前缀的短提交锁。 |
+| `prefix_wait` | 单 key 在代际采样、业务提交或复用结果发布时，正在等待同前缀的短提交锁。 |
 | `prefix_retry` | 单 key 刷新发现前缀代际变化后主动重试。 |
 | `prefix_scan_fallback` | 前缀索引不可用，降级为 SCAN。 |
 | `refresh_batch_done` / `refresh_all_done` | 批量刷新或全量刷新完成。 |
@@ -594,7 +598,7 @@ go test -run '^$' -bench '^BenchmarkRedisCollectionWrite$' -benchmem -benchtime=
 - 自定义 Store 按使用能力实现 `MarkerReplaceStore`、`HashFieldsStore`、`FieldsEmptyStore`、`PrefixReplaceStore` 和 `GuardedPatternStore`，并遵守 marker 状态切换与“先写新快照、后删旧 key”的失败语义；`DeleteByPrefix` 需要按可信索引走快路径时还要实现 `PrefixIndexStore`，否则只能通过 `GuardedPatternStore` 执行带 guard 的 SCAN。需要支持前缀操作时还应在 Loader 前完成等价的拓扑校验。
 - 自定义 Store 的 `ApplyMutation` 必须先登记新索引、再提交业务状态；在线删除可以保留陈旧索引成员，不能让旧 owner 延迟移除新成员。收到 `LockGuard` 的可见写删必须在实际变更的同一原子边界内校验 owner；需要构造期校验时实现专用 `StoreValidator`。
 - 自定义 Store 的 `AcquireRefreshLock` 必须原子返回锁竞争时的当前 owner，避免快 Loader 在抢锁与读取 owner 之间完成所造成的重复回源窗口。
-- 需要前缀 SCAN 对账的 Cluster wrapper 暴露完整 `ForEachMaster` 能力，并已在真实环境验证所有 master 可达；该能力不放宽同槽限制。
+- Redis 客户端装饰器真实透出底层只读 `Options`；需要前缀 SCAN 对账的 Cluster 装饰器还暴露完整 `ForEachMaster`，并已在真实环境验证所有 master 可达。
 - 非 full Loader 只返回 `Entry.Key == params.Key`；只有前缀 full Loader 可以返回同 Target 前缀下的完整快照。
 - 根据单实例数据源预算设置 `WithLoaderTimeout` 和 `WithLoaderConcurrency`。
 - 不存在数据的热点 key 开启 `AllowEmptyMarker`。

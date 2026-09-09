@@ -106,9 +106,9 @@ type PrefixMutationValidator interface {
 	ValidatePrefixMutation(ctx context.Context, prefix string) error
 }
 
-// PrefixMutationTopologyStore 暴露无需网络探测的前缀原子提交拓扑能力。
+// PrefixMutationTopologyStore 声明成员写入能否加入前缀锁、代际和索引协议。
 type PrefixMutationTopologyStore interface {
-	// AllowsPrefixMutation 声明无需探测的前缀能力；另有 PrefixMutationValidator 时 Manager 会在回源前调用它。
+	// AllowsPrefixMutation 只判断成员提交协调能力；全量写删仍由 PrefixMutationValidator 校验。
 	AllowsPrefixMutation(prefix string) bool
 }
 

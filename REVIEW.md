@@ -2,22 +2,145 @@
 
 ## go-v1.22 分支同步记录
 
-2026-09-09 将 `main` 的 `7d54bf426f18146211d120c502b311ed0ed7418d` 合入 `go-v1.22`。功能源码、Lua、README 主体和测试能力与 `main` 对齐；目标分支继续声明 `go 1.22.0`，并保留原分支已锁定且可由 Go 1.22 构建的依赖版本。下方第十四轮及更早记录是 `main` 对应快照的审查历史，本节记录该快照在 Go 1.22 分支的适配差异和重新验证结果。
+2026-09-09 将 `main` 的 `5eda6a8fd963d83334adb92d3b94435afc944d74` 同步到 `go-v1.22`。功能源码、Lua、README 主体和测试能力与 `main` 对齐；目标分支继续声明 `go 1.22.0`，并保留该分支已锁定且可由 Go 1.22 构建的依赖版本。下方第十五轮及更早记录是 `main` 对应快照的审查历史，本节记录同一实现对 Go 1.22 的适配边界。
 
-相对 `main` 共有 43 个文件存在分支差异：README 与两个模块文件说明版本边界；6 个非测试 Go 文件替换 `strings.SplitSeq/SplitAfterSeq`、`maps.Keys + slices.Sorted` 和表达式 `new`；34 个测试文件替换 `testing.T/B.Context`、`B.Loop`、`WaitGroup.Go`、标准库 `errors.AsType` 和表达式 `new`。测试基础上下文由 Go 1.22 兼容 helper 提供，需要验证取消时序的用例仍显式使用 `WithCancel` 或 `WithTimeout`；基准使用 `b.N`，并在循环前调用 `ResetTimer`，避免把准备数据计入结果。没有新增目录、生产接口、Redis Key、值、TTL、Lua 参数或失败重试分支。
+相对 `main` 共有 45 个文件存在分支差异：README、审查账本和两个模块文件说明版本边界；6 个生产 Go 文件替换 Go 1.23 及以上语法或标准库 API，其中 `manager.go` 继续处理 Go 1.22 `crypto/rand.Read` 返回的错误；35 个测试文件替换 `testing.T/B.Context`、`B.Loop`、`WaitGroup.Go`、标准库 `errors.AsType` 和表达式 `new`。测试基础上下文由 Go 1.22 兼容 helper 提供，取消时序用例仍显式使用 `WithCancel` 或 `WithTimeout`；基准使用 `b.N`，并在循环前调用 `ResetTimer`，避免把准备数据计入结果。没有新增目录、生产接口、Redis Key、值、TTL、Lua 参数或失败重试分支。
 
 | 检查 | Go 1.22.12 最终候选结果 |
 | --- | --- |
-| 全量 | `go test -json -count=1 -timeout=180s ./...`：979 项及子测试通过，0 失败、0 跳过；本地单节点和 Cluster Redis 均实际执行。 |
-| 竞态 | `go test -race -shuffle=2026090922 -json -count=1 -timeout=180s ./...`：979 项通过，0 失败、0 跳过，无竞态报告。 |
-| 编译与静态检查 | `go test -run '^$' ./...`、`go vet ./...`、`go build ./...`、`gofmt -l .`、`go mod verify` 均退出 0；`go mod tidy` 后模块文件无变化。 |
-| 契约 | 导出声明 AST 对照 `main`：库 209 项、示例 21 项一致；15 份 Lua 与 `main` 字节一致。 |
+| 全量 | `go test -json -count=1 -timeout=180s ./...`：991 项及子测试通过，0 失败、0 跳过；本地单节点和六节点 Cluster Redis 均实际执行。 |
+| 竞态 | `go test -race -shuffle=2026090901 -json -count=1 -timeout=180s ./...`：991 项通过，0 失败、0 跳过，无竞态报告。 |
+| 编译与静态检查 | `go test -run '^$' ./...`、`go vet ./...`、`go build ./...`、`go list ./...`、`gofmt -l .`、`go mod verify` 均退出 0；`go mod tidy` 后模块文件无变化。 |
+| 契约 | 库与示例的 `go doc -all` 输出分别与 `main` 完全一致；15 份 Lua 与 `main` 字节一致。 |
 
 | 正常逻辑缺陷 | 极端运行条件 | 验证环境阻塞 |
 | --- | --- | --- |
-| Go 1.22 编译首先识别出上述高版本语法和测试 API，期望是目标工具链完整编译，实际在适配后全部包编译并通过全量/race；这是分支兼容缺陷，已修改 40 个 Go 文件。未发现同步引入的业务逻辑缺陷。 | 本轮没有新增故障注入；从 `main` 同步的 Redis 失锁、回复丢失和网络读期限用例均在全量/race 中通过，已测范围内处理符合预期。 | Go 1.22 的 `go mod tidy` 不支持 `-diff`，该命令在修改文件前退出；改用 `go mod tidy` 后核对模块文件仍与原 `go-v1.22` 分支一致。无剩余环境阻塞。 |
+| 增量移植时识别出 Go 1.22 的 `crypto/rand.Read` 仍返回可处理错误，不能沿用 `main` 忽略返回值的 Go 1.24+ 实现；目标分支保留既有跨进程 owner 备用路径。新增测试中的两处 `t.Context` 改用分支 helper，最终全部包由 Go 1.22.12 编译。未发现同步引入的业务逻辑缺陷。 | 本轮没有新增故障注入；从 `main` 同步的失锁、命令/回复故障、超时和索引失信回归均在全量与 race 中通过，已测范围内处理符合预期。 | 第一次真实 Cluster 全量测试未注入容器认证，26 个失败均为 `NOAUTH`，尚未进入业务断言；从容器环境向测试进程注入现有密码后，原命令 991 项全部通过。认证值未写入仓库或测试日志，无剩余环境阻塞。 |
 
 本次同步不需要数据库迁移、回填、缓存清理或补偿。若部署版本尚未执行下文既有的 ready 角色或分片协议升级步骤，仍按对应维护窗口处理；Go 版本适配本身不新增运维动作。
+
+## 第十五轮生产复核
+
+2026-09-09 以 `main` 的 `7d54bf426f18146211d120c502b311ed0ed7418d` 为起点，重新检查全部 80 个跟踪文件：16 个生产 Go、43 个测试 Go、15 个 Lua、2 个模块文件及 4 份文档/许可。复核从 Manager 公开入口追到 singleflight、分布式锁、Loader、代际、Redis 写删、完成状态和指标；Redis 分区逐项对照 Go 与 Lua 的 KEYS/ARGV、同槽、TTL、索引完整性及失败返回。本轮仍只检查 table-cache，不读取或修改消费者项目。
+
+### 处理结果
+
+| 问题 | 触发与证据 | 处理及行为边界 |
+| --- | --- | --- |
+| 可识别的 Cluster 包装器绕过副本读校验 | 原实现只断言具体 `*redis.ClusterClient`，但嵌入包装器提升的 `ForEachMaster` 又会被识别为 Cluster。新增回归在 `ReadOnly`、`RouteByLatency`、`RouteRandomly` 三种配置下均先得到错误的 `nil`。 | `redis_store.go` 按 `Options() *redis.ClusterOptions` 能力校验包装器；返回 nil 或启用副本读均拒绝，安全包装器继续通过。 |
+| 不透明包装器绕过拓扑与前缀协调 | 只嵌入 `redis.UniversalClient` 会隐藏底层 `Options` 和 `ForEachMaster`，单节点及 Cluster 包装器校验均错误返回 nil；只有 Cluster `Options` 的包装器又把固定 tag 前缀能力判为 false，两个 Manager 共用 Redis 时，新成员没有登记到已建立的可信索引。 | 校验只接受可识别且非 nil 的 `Options`，装饰器负责真实透出底层配置，其它包装器 fail-close；固定 tag 的安全 Cluster 包装器即使没有 `ForEachMaster`，成员刷新仍进入前缀锁、代际和索引。全量写删另行要求 `ForEachMaster`，缺失时在 Loader 或 Redis 副作用前拒绝。 |
+| 锁 owner 弱随机备用分支不可达 | Go 1.26 的 `crypto/rand.Read` 保证填满缓冲区，系统随机源失败会不可恢复终止；原 hostname/PID/时间 fallback、两个全局状态和唯一 `os` 依赖没有可达调用。 | `newLockValue` 保留 16 字节随机值及 32 位十六进制格式，删除不可达分支；不把此项描述为随机源故障恢复。 |
+| 错误与等待说明偏离真实顺序 | `prefix_wait` 可发生在代际采样、业务提交或无 Loader 的复用结果发布；刷新上下文已有取消 cause 时不会保留 Loader 返回的其它错误。 | README 按真实锁阶段和回源结果处理分支修正；Prometheus 只更正 `prefix_wait_total` HELP，名称、类型、标签和计数位置不变。 |
+
+公开 Go 声明和签名、JSON 字段、错误常量、Redis Key/值、TTL、Lua 参数与返回协议均未改。`redis.UniversalClient` 装饰器须保留底层 `Options` 方法；Cluster 前缀强操作还须暴露 `ForEachMaster`。无法审计拓扑时，`ValidateTablecacheStore` 和 RedisStore 操作返回既有 `ErrRedisTopologyUnsupported`；`NewManager` 按原契约包装为 `ErrInvalidConfig` 并拒绝启动。`prefix_wait_total` HELP 的修正须使用新 Registry（通常随进程替换建立），不能复用仍保留旧 HELP 描述符的 Registry。15 份 Lua 均未修改，无脚本 SHA、缓存重建或数据迁移要求。
+
+### 诊断分类
+
+| 正常逻辑缺陷 | 极端运行条件 | 验证环境阻塞 |
+| --- | --- | --- |
+| 两组正常配置缺陷均已修复：嵌入 `*redis.ClusterClient` 并启用任一副本读选项时，三个红灯子例均错误返回 nil；完全不透明的单节点和 Cluster 包装器也错误通过构造。安全 Options-only Cluster 包装器的固定 tag 前缀能力错误为 false，动态回归确认成员未登记共享索引。修复后构造、能力、索引登记和后续删除全部符合预期。真实副本延迟没有动态注入，不把配置校验回归扩大为旧读实测。 | 既有测试继续覆盖失锁、命令/回复故障、超时、部分 Pipeline、索引证据丢失及代际淘汰；最终全量和 race 均在受控错误或拒写边界结束。本轮未演练整套 Redis 停机、哨兵切主和真实 Cluster 槽迁移，未发现新的韧性缺陷。 | 聚焦拓扑测试首次在沙箱内绑定 miniredis 端口失败，尚未到达待测逻辑；使用获准的本地网络权限原命令重跑后通过。初次 `go list` 和 API 对照未指定可写 `GOCACHE`，被默认缓存权限阻断；改用 `/private/tmp` 后原检查通过。Docker Redis 环境可用，最终真实用例 0 跳过，无剩余阻塞。 |
+
+### 本轮验证
+
+执行目录 `/Users/a0000/dnmp/www/table-cache`，使用 Go 1.26.8、单节点 Redis 8.2.2 和六节点 Cluster Redis 8.2.7；仓库外启动器只注入本地连接配置，不修改服务数据目录。代码修改及本账本写入后均按相同范围验证最终快照。
+
+| 检查 | 命令与结果 |
+| --- | --- |
+| 缺陷复现 | `go test -count=1 -run '^TestClusterReplicaReadRoutingIsRejected$' .`：修复前 3 个 embedded 子例失败，均为校验错误地返回 nil。 |
+| 聚焦回归 | 包装器路由、构造拒绝、前缀索引协调和拓扑探测共 8 个顶层用例通过；关键包装器用例另以 `-count=20` 重跑。 |
+| 全量 | `go test -json -count=1 -timeout=180s ./...`：991 项通过，0 失败、0 跳过；包含真实单节点与 Cluster。 |
+| 竞态 | `go test -race -shuffle=2026090901 -json -count=1 -timeout=180s ./...`：991 项通过，0 失败、0 跳过，无竞态报告。 |
+| 静态与模块 | `go vet ./...`、`go build ./...`、`go list ./...`、`go mod verify`、`go mod tidy -diff`、`gofmt -l .`、`git diff --check` 均退出 0；模块文件无变化，格式列表为空。 |
+| API | 仓库外 AST 对照器比较本轮起点与最终源码：库 209 项、示例 21 项导出声明及签名一致。 |
+| 已知漏洞 | `govulncheck@v1.7.0 ./...` 退出 0，结果为 `No vulnerabilities found.`；工具未加入项目依赖。 |
+| 审查扫描 | Go 注释扫描保留 34 条已逐项复核的结构提示，理由沿用下方资产装载块和示例字段记录；Redis 扫描的 3 条分别是统一默认命名空间、进程内 flight 名和示例命名空间，不是散落业务 Key。 |
+
+### 第十五轮逐文件语义账本
+
+| 文件 | 本轮语义检查 | 结果 |
+| --- | --- | --- |
+| `BENCHMARKS.md` | 核对基准规模、真实网络与分配口径；本轮没有性能数据，不沿用历史数字宣称提升。 | 保留 |
+| `LICENSE` | 核对 MIT 权利主体和再分发文本，与运行实现无联动。 | 保留 |
+| `README.md` | 对照构造、读穿、刷新、拓扑、指标和发布说明；修正包装器能力、Loader 错误和 prefix wait 顺序。 | 修改 |
+| `REVIEW.md` | 检查历史轮次的时点边界，新增本轮问题、验证、分类及 80 文件账本。 | 修改 |
+| `admin_response.go` | 核对逐项错误、摘要纠正、安全业务码和 JSON 隔离。 | 保留 |
+| `admin_response_test.go` | 核对混合状态、过期摘要、空数组及原始错误不序列化。 | 保留 |
+| `example/admin_integration/main.go` | 核对 Redis 构造、共享 Manager、预热、HTTP 输入、TLS、拓扑回退和资源关闭。 | 保留 |
+| `example/admin_integration/main_test.go` | 核对路由、请求上限、预热失败、SHARDS/SLOTS、TLS 和类型 nil。 | 保留 |
+| `example/admin_integration/redis_deadline_test.go` | 核对请求已到达后的读期限、错误返回和连接回收。 | 保留 |
+| `go.mod` | 核对 Go 1.26/toolchain 及直接、间接依赖，未新增或升级依赖。 | 保留 |
+| `go.sum` | 核对与模块清单一致，本轮没有依赖内容变化。 | 保留 |
+| `lock_guard_test.go` | 核对真实锁 owner 获取、失败中止和独立上下文释放。 | 保留 |
+| `manager.go` | 复核全部公开入口到锁、Loader、代际、提交、回读和指标；删除随机 owner 不可达 fallback。 | 修改 |
+| `manager_concurrency.go` | 核对槽位等待、执行预算、取消复查、迟到结果拒写和槽位释放。 | 保留 |
+| `manager_config.go` | 核对 Target/Entry/Option 的默认、范围、TTL 溢出和能力约束。 | 保留 |
+| `manager_fields.go` | 核对字段归一、签名、flight 隔离、完整性检查、增量写和字段负缓存。 | 保留 |
+| `manager_fields_performance_test.go` | 核对错误优先级、输入所有权及 1/32/1000 字段基准边界。 | 保留 |
+| `manager_guard_regression_test.go` | 核对失锁拒写、锁名、同槽、字段和空集合提交边界；不透明客户端改为构造期拒绝。 | 修改测试边界 |
+| `manager_input_ownership_test.go` | 核对策略指针复制、取消后复用及非法 Hash key 零副作用。 | 保留 |
+| `manager_loader_cancellation_test.go` | 核对排队取消、Loader 迟到成功/空值/错误、锁和旧值终态。 | 保留 |
+| `manager_lock_cause_test.go` | 核对 owner 接管、续期取消、Store 原错误与失锁 cause 组合。 | 保留 |
+| `manager_lookup_performance_test.go` | 核对 KeyParts 形状、固定/前缀命中入口和目标匹配基准。 | 保留 |
+| `manager_performance_test.go` | 核对批量进度、结果顺序、IgnoreCancel 后续任务和并发峰值。 | 保留 |
+| `manager_redis_benchmark_test.go` | 核对真实 Redis 1000 项、32 并发、独立 Dest、marker 和清理范围。 | 保留 |
+| `manager_reuse_regression_test.go` | 核对删除后旧业务值与完成代际不能被迟到 owner 再发布。 | 保留 |
+| `manager_runtime_regression_test.go` | 核对 typed nil、Loader 自取消和 scheduled/requested flight 隔离。 | 保留 |
+| `manager_state.go` | 核对回源前代际采样、整批预检、重复 key、空集合和前缀替换顺序。 | 保留 |
+| `manager_state_regression_test.go` | 核对 ready/代际、删除交错、字段 marker、取消和复用发布回归。 | 保留 |
+| `manager_test.go` | 核对公开入口矩阵、锁顺序、等待重试、指标、分页和配置失败断言。 | 保留 |
+| `production_safety_regression_test.go` | 扩展单节点及 Cluster 包装器矩阵，并用双 Manager 回归锁定固定 tag 成员的索引登记和删除。 | 修改 |
+| `prometheus_labels_test.go` | 核对非法 UTF-8、负数样本丢弃和后续合法样本。 | 保留 |
+| `prometheus_metrics.go` | 核对注册/复用、标签基数和计数位置；修正 prefix wait HELP 的锁阶段。 | 修改 |
+| `prometheus_metrics_test.go` | 核对 Gather 输出、计数与直方图、重复构造和标签匹配。 | 保留 |
+| `prometheus_options_test.go` | 核对桶切片所有权、Option 复用和并发构造。 | 保留 |
+| `prometheus_registration_test.go` | 核对类型、标签、Curry 冲突、已有桶和部分注册失败。 | 保留 |
+| `redis_cluster_integration_test.go` | 核对单节点/Cluster 真实入口、地址改写、种子误连、固定 tag 和精确清理。 | 保留 |
+| `redis_collection_performance_test.go` | 核对写入批界、集合类型、TTL、覆盖/增量及多拓扑测试入口。 | 保留 |
+| `redis_fields_batch_test.go` | 核对 255/256/257/10000 字段、失锁先拒、其它字段与 TTL 保留。 | 保留 |
+| `redis_fields_empty.go` | 核对字段组合 registry、TTL、guard、同槽、类型预检和 Lua 参数。 | 保留 |
+| `redis_fields_guard_regression_test.go` | 核对 registry/业务 key 别名、空 key 和正向写回撤销旧组合。 | 保留 |
+| `redis_guard.go` | 核对 guarded mutation、同槽、Pipeline 错误和拓扑识别；Options-only 包装器的成员提交参与前缀协议，全量操作仍要求 master 遍历。 | 修改 |
+| `redis_guard_pipeline_test.go` | 核对首条 EVAL、后续 SHA、失锁拒写和失败 key 诊断。 | 保留 |
+| `redis_lua.go` | 核对 BOM、头部说明及正文前换行处理，正文注释和字符串字节保持。 | 保留 |
+| `redis_lua_test.go` | 核对 BOM、CRLF、字符串内 `--`、正文注释及脚本顺序。 | 保留 |
+| `redis_prefix_index.go` | 核对登记、64 分片、manifest/位图/哨兵、SCAN 收敛和确认删除量。 | 保留 |
+| `redis_prefix_index_binary_key_test.go` | 核对 NUL 业务 key、内部哨兵和原始字节边界。 | 保留 |
+| `redis_prefix_index_concurrency_test.go` | 核对 ZSCAN/剪枝交错、过期 owner 和 guard 阻断。 | 保留 |
+| `redis_prefix_index_guard_test.go` | 核对共同 guard、跨槽、预检和无效输入零 I/O。 | 保留 |
+| `redis_prefix_index_isolation_test.go` | 核对不同索引角色、旧布局、manifest 和子 key 隔离。 | 保留 |
+| `redis_prefix_index_performance_test.go` | 测试 Cluster 装饰器补充安全路由配置，保持组装基准不走网络。 | 修改测试装配 |
+| `redis_prefix_index_pipeline_regression_test.go` | 核对命令上限、跨批哨兵要求和部分失败位置。 | 保留 |
+| `redis_prefix_index_retention_test.go` | 核对限量剪枝、恢复登记、延迟快照和重建中过期。 | 保留 |
+| `redis_prefix_pattern_test.go` | 核对 glob 转义、非 UTF-8 前缀和实际二进制删除。 | 保留 |
+| `redis_pruning_regression_test.go` | 核对字段 registry 与前缀索引每次最多剪枝 256 项。 | 保留 |
+| `redis_scan_raw_key_test.go` | 核对空白/空物理 key、分页错误和已确认删除计数。 | 保留 |
+| `redis_scripts/acquire_refresh_lock.lua` | 对照锁重入、NX、owner 返回与毫秒 TTL。 | 保留 |
+| `redis_scripts/delete_hash_fields.lua` | 对照 guard/类型预检、字段删除和 registry 清理顺序。 | 保留 |
+| `redis_scripts/fields_empty_registry.lua` | 对照 Redis TIME、有效期判断和有界过期剪枝。 | 保留 |
+| `redis_scripts/guarded_mutation.lua` | 对照参数预检、覆盖/增量、临时集合、TTL 和写后删。 | 保留 |
+| `redis_scripts/mutate_collection.lua` | 对照类型、配对、分数校验、批量增量和空输入 TTL。 | 保留 |
+| `redis_scripts/prefix_index_activate.lua` | 对照旧 manifest 撤信、位图激活和分片登记顺序。 | 保留 |
+| `redis_scripts/prefix_index_add.lua` | 对照 owner、哨兵、成员时间、256 项剪枝和 TTL。 | 保留 |
+| `redis_scripts/prefix_index_commit.lua` | 对照位图、manifest 提交、TTL 和后续验信职责。 | 保留 |
+| `redis_scripts/prefix_index_prepare.lua` | 对照重建准备、空位图和在线可信状态隔离。 | 保留 |
+| `redis_scripts/read_collection_limited.lua` | 对照代际、类型、数量上限和三态返回。 | 保留 |
+| `redis_scripts/refresh_lock.lua` | 对照 owner 相等续期及失锁返回值。 | 保留 |
+| `redis_scripts/release_lock.lua` | 对照旧 owner 不得释放后继锁。 | 保留 |
+| `redis_scripts/replace_collection.lua` | 对照临时 key、完整构建后替换、空集合和最终 TTL。 | 保留 |
+| `redis_scripts/replace_fields_with_empty.lua` | 对照双 key 类型预检、字段删除、组合登记和期限。 | 保留 |
+| `redis_scripts/replace_with_marker.lua` | 对照 guard/别名预检、先写 marker 后批量删除。 | 保留 |
+| `redis_slot_test.go` | 核对原始物理 key、真实 Cluster slot 和 guard 同槽。 | 保留 |
+| `redis_store.go` | 复核构造、预检、编码、读取、分页、TTL 和结果转换；按单节点或 Cluster Options 校验装饰器并拒绝不透明拓扑。 | 修改 |
+| `redis_store_regression_test.go` | 测试 master 和拓扑探测装饰器补充对应 Options，继续覆盖写删、锁、索引与读取上限。 | 修改测试装配 |
+| `redis_write_args_test.go` | 核对参数配对、编码一次、重试、输入所有权和原始 key。 | 保留 |
+| `redis_write_preflight_test.go` | 核对集合上限先于编码，后项编码失败时整批零副作用。 | 保留 |
+| `refresh_response.go` | 核对逐项失败优先、摘要纠正、安全响应和原错误保留。 | 保留 |
+| `refresh_response_test.go` | 核对成功、失败、取消、摘要和空数组 JSON。 | 保留 |
+| `response_performance_test.go` | 核对失败 key 顺序、原始错误、外部摘要和基准输入。 | 保留 |
+| `store.go` | 核对 Store 及可选能力接口、共同锁域、部分提交和失败契约；澄清成员协调与全量校验的职责边界。 | 修改注释 |
+| `types.go` | 核对 Target/Entry/Options/结果类型、默认继承、JSON 和输入所有权。 | 保留 |
+
+仓库没有项目自有 YAML、SQL、数据库 Model 或 CI 文件。本轮开始前已有的 `.idea/` 不参与构建和发布，保持未跟踪且不纳入交付。没有新增目录或依赖；新增两个私有 Options 能力接口，分别校验单节点/哨兵和 Cluster 装饰器。没有迁移、回填、缓存失效或补偿任务；上线前须确认现有客户端装饰器没有只嵌入 `redis.UniversalClient` 而隐藏底层 `Options`。
 
 ## 第十四轮范围与结果
 

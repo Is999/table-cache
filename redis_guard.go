@@ -252,7 +252,7 @@ func (s *RedisStore) knownDistributedClient() bool {
 		return false
 	}
 	switch s.client.(type) {
-	case *redis.ClusterClient, redisMasterScanner:
+	case *redis.ClusterClient, redisClusterOptionsProvider, redisMasterScanner:
 		return true
 	default:
 		return false
@@ -273,22 +273,16 @@ func (s *RedisStore) isRingTopology() bool {
 	return shardScanner && !masterScanner
 }
 
-// AllowsPrefixMutation 仅按客户端类型预判前缀能力；实际操作仍须调用 ValidatePrefixMutation。
+// AllowsPrefixMutation 判断成员写入能否参与前缀锁和索引协议；全量操作仍须调用 ValidatePrefixMutation。
 func (s *RedisStore) AllowsPrefixMutation(prefix string) bool {
 	prefix = strings.TrimSpace(prefix)
-	if prefix == "" {
+	if prefix == "" || s.validate() != nil {
 		return false
-	}
-	if s.isRingTopology() {
-		return false
-	}
-	if _, single := s.client.(*redis.Client); single {
-		return true
 	}
 	if s.knownDistributedClient() {
 		return hasRedisClusterHashTag(prefix)
 	}
-	return false
+	return true
 }
 
 // ValidatePrefixMutation 拒绝跨槽前缀及误连 Cluster 的单节点客户端，未知拓扑按不支持返回。
@@ -300,7 +294,7 @@ func (s *RedisStore) ValidatePrefixMutation(ctx context.Context, prefix string) 
 	if prefix == "" {
 		return errors.Errorf("缓存前缀不能为空")
 	}
-	if _, single := s.client.(*redis.Client); single {
+	if !s.knownDistributedClient() {
 		cluster, err := s.detectClusterTopology(ctx)
 		if err != nil {
 			return errors.Tag(err)
@@ -310,13 +304,13 @@ func (s *RedisStore) ValidatePrefixMutation(ctx context.Context, prefix string) 
 		}
 		return nil
 	}
-	if s.AllowsPrefixMutation(prefix) {
-		return nil
-	}
-	if s.knownDistributedClient() {
+	if !hasRedisClusterHashTag(prefix) {
 		return errors.Wrapf(ErrDistributedPrefixHashTagRequired, "Redis Cluster前缀[%s]必须包含固定hash tag", prefix)
 	}
-	return errors.Wrapf(ErrRedisTopologyUnsupported, "无法确认Redis客户端拓扑，拒绝前缀[%s]执行强一致操作", prefix)
+	if _, ok := s.client.(redisMasterScanner); !ok {
+		return errors.Wrapf(ErrRedisTopologyUnsupported, "Redis Cluster装饰器未暴露ForEachMaster拓扑能力")
+	}
+	return nil
 }
 
 // detectClusterTopology 在客户端生命周期内缓存已确认拓扑；连接、鉴权和未知响应不缓存。
