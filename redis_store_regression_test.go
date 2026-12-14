@@ -835,11 +835,12 @@ func TestRedisStoreUnlinkMixedResults(t *testing.T) {
 				partialPipelineCommands: failedAt,
 				pipelineErr:             execErr,
 				pipelineMatch: func(cmds []redis.Cmder) bool {
+					// 业务 Pipeline 执行时可能触发嵌套的建连 Pipeline，只记录单键 UNLINK 批次。
+					if !isSingleKeyUnlinkBatch(cmds) {
+						return false
+					}
 					batch := make([]string, len(cmds))
 					for i, cmd := range cmds {
-						if cmd.Name() != "unlink" || len(cmd.Args()) != 2 {
-							t.Fatalf("expected single-key UNLINK, got %v", cmd.Args())
-						}
 						batch[i] = fmt.Sprint(cmd.Args()[1])
 					}
 					batches = append(batches, batch)
@@ -887,6 +888,10 @@ func TestRedisStoreUnlinkReportsCommandErrors(t *testing.T) {
 	store := NewRedisStore(client, WithPipelineRetries(0))
 	first, second, batch := stdErrors.New("first command"), stdErrors.New("second command"), stdErrors.New("batch")
 	client.AddHook(&redisFaultHook{pipelineErr: batch, pipelineMatch: func(cmds []redis.Cmder) bool {
+		// 两条错误只分别设置给预期的单键删除。
+		if len(cmds) != 2 || !isSingleKeyUnlinkBatch(cmds) {
+			return false
+		}
 		cmds[0].SetErr(first)
 		cmds[1].SetErr(second)
 		return true
@@ -913,6 +918,10 @@ func TestRedisStoreUnlinkRetryReportsPendingCause(t *testing.T) {
 	client.AddHook(&redisFaultHook{
 		pipelineErr: firstErr,
 		pipelineMatch: func(cmds []redis.Cmder) bool {
+			// 回退次数只由业务 UNLINK 决定，连接初始化不会消耗故障注入机会。
+			if !isSingleKeyUnlinkBatch(cmds) {
+				return false
+			}
 			attempt++
 			if attempt != 1 {
 				return false
@@ -924,7 +933,7 @@ func TestRedisStoreUnlinkRetryReportsPendingCause(t *testing.T) {
 	client.AddHook(&redisFaultHook{
 		partialPipelineCommands: 1,
 		pipelineErr:             retryErr,
-		pipelineMatch:           func([]redis.Cmder) bool { return true },
+		pipelineMatch:           isSingleKeyUnlinkBatch,
 	})
 
 	deleted, err := store.unlinkKeys(ctx, client, []string{"recovered", "pending"})
@@ -938,6 +947,16 @@ func TestRedisStoreUnlinkRetryReportsPendingCause(t *testing.T) {
 	if values, err := client.MGet(ctx, "recovered", "pending").Result(); err != nil || !reflect.DeepEqual(values, []any{nil, "b"}) {
 		t.Fatalf("MGet() values=%v error=%v, want only pending=b", values, err)
 	}
+}
+
+// isSingleKeyUnlinkBatch 将删除故障限定在由单键 UNLINK 组成的非空 Pipeline。
+func isSingleKeyUnlinkBatch(cmds []redis.Cmder) bool {
+	for _, cmd := range cmds {
+		if cmd.Name() != "unlink" || len(cmd.Args()) != 2 {
+			return false
+		}
+	}
+	return len(cmds) > 0
 }
 
 // TestRedisStorePrefixIndexShardsAndActualDeleteCount 验证索引分槽且删除指标使用真实UNLINK数量。

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Is999/go-utils/errors"
+	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -2704,36 +2705,38 @@ func TestManagerRefreshWaitSchedule(t *testing.T) {
 	}
 }
 
-// TestManagerRefreshWaitPipeline 验证锁 miss 时仍能识别结果读取失败，正常轮询只需要一次管道往返。
+// TestManagerRefreshWaitPipeline 验证每轮只分发一次业务 Pipeline，且锁 miss 不掩盖结果读取失败。
 func TestManagerRefreshWaitPipeline(t *testing.T) {
-	client := collectionTestClient(t, "memory")
-	hook := &prefixIndexIOHook{}
-	client.AddHook(hook)
-	m, err := NewManager(NewRedisStore(client), nil, WithWait(time.Millisecond, 1))
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx := t.Context()
-	params := LoadParams{Target: Target{Index: "wait"}, Key: "tc:wait"}
-	resultKey := m.rebuildResultKey(params.Key)
-	if err := client.Set(ctx, resultKey, "other", time.Minute).Err(); err != nil {
-		t.Fatal(err)
-	}
-	hook.record.Store(true)
-	at, err := m.waitRebuilt(ctx, &params, resultKey, &refreshOptions{}, "other", time.Now())
-	hook.record.Store(false)
-	if err != nil || at.IsZero() || hook.calls.Load() != 1 {
-		t.Fatalf("ready=%t error=%v round trips=%d", !at.IsZero(), err, hook.calls.Load())
-	}
-	if err := client.Del(ctx, resultKey).Err(); err != nil {
-		t.Fatal(err)
-	}
-	if err := client.HSet(ctx, resultKey, "field", "wrong type").Err(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := m.waitRebuilt(ctx, &params, resultKey, &refreshOptions{}, "other", time.Now()); err == nil || !strings.Contains(err.Error(), "WRONGTYPE") {
-		t.Fatalf("result type error masked by lock miss: %v", err)
-	}
+	testRedisPipelineStates(t, func(t *testing.T, server *miniredis.Miniredis, client *redis.Client, hook *roundTripCountingHook, warm bool) {
+		m, err := NewManager(NewRedisStore(client), nil, WithWait(time.Millisecond, 1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := t.Context()
+		params := LoadParams{Target: Target{Index: "wait"}, Key: "tc:wait"}
+		// 直接放入完成标记，令首次 Pipeline 同时观察到锁缺失和匹配的 owner。
+		resultKey := m.rebuildResultKey(params.Key)
+		if err := server.Set(resultKey, "other"); err != nil {
+			t.Fatal(err)
+		}
+		server.SetTTL(resultKey, time.Minute)
+		at, err := m.waitRebuilt(ctx, &params, resultKey, &refreshOptions{}, "other", time.Now())
+		if err != nil || at.IsZero() {
+			t.Fatalf("ready=%t error=%v", !at.IsZero(), err)
+		}
+		hook.assertPipelineBatches(t, warm, 2)
+
+		// 用错误类型替换完成标记，同时保持锁缺失，验证错误仍被传给等待者。
+		if err := client.Del(ctx, resultKey).Err(); err != nil {
+			t.Fatal(err)
+		}
+		if err := client.HSet(ctx, resultKey, "field", "wrong type").Err(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := m.waitRebuilt(ctx, &params, resultKey, &refreshOptions{}, "other", time.Now()); err == nil || !strings.Contains(err.Error(), "WRONGTYPE") {
+			t.Fatalf("result type error masked by lock miss: %v", err)
+		}
+	})
 }
 
 // TestManagerWaitRebuiltRejectsStaleMarker 验证锁释放后不会接受其它 owner 遗留的完成标记。

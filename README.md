@@ -336,6 +336,8 @@ store := tablecache.NewRedisStore(client)
 
 `RedisStore` 使用调用方提供的客户端，不改写其连接选项。应启用 `ContextTimeoutEnabled`，并保留有界的 `DialTimeout`、`ReadTimeout`、`WriteTimeout` 和重试次数；这些选项与 ctx 期限共同约束 Redis I/O。仅设置 Manager 的 Loader 超时，不能强制中断忽略期限的客户端或自定义 Store；`ContextTimeoutEnabled` 也不等于任意无期限 ctx 的取消信号都能立即中断正在进行的 socket 读取。示例的单节点、Cluster 节点及种子探测均启用此选项，默认连接超时和重试值仍由 go-redis 提供。
 
+go-redis v9.24.1 默认使用独立的 Pipeline 连接池，按需建连，池满时回退到普通池。`PipelinePoolSize` 默认为 10。设置 `MaxActiveConns` 后，应按每个客户端的 `MaxActiveConns + PipelinePoolSize` 估算这两个池的连接上限；Cluster 需按各节点客户端分别计算。
+
 如果 Redis Cluster 返回的是容器 hostname，需要在业务 Redis 客户端层处理地址改写；真实集成测试可参考 `redis_cluster_integration_test.go` 的 `TABLECACHE_REDIS_ADDR_MAP`。Redis 6.2 不支持 `CLUSTER SHARDS` 时，示例会回退到 `CLUSTER SLOTS`。
 
 `RedisStore` 接受 `redis.UniversalClient`，但生产支持范围只包括可审计配置的单节点、哨兵当前主节点和 Cluster master 路由：

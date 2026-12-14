@@ -5,11 +5,13 @@ import (
 	stdErrors "errors"
 	"fmt"
 	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/redis/go-redis/v9"
 )
@@ -93,10 +95,17 @@ func (s *readOverrideStore) Read(ctx context.Context, key string, typ CacheType)
 	return s.RedisStore.Read(ctx, key, typ)
 }
 
-// roundTripCountingHook 统计 go-redis 发出的单命令或 Pipeline 网络批次。
+// roundTripCountingHook 分别记录业务分发和连接初始化，保留每批业务 Pipeline 的大小。
 type roundTripCountingHook struct {
-	roundTrips  atomic.Int64
-	maxCommands atomic.Int64
+	mu    sync.Mutex
+	trips redisRoundTrips
+}
+
+// redisRoundTrips 记录一次测试操作经过 Hook 的请求批次。
+type redisRoundTrips struct {
+	commands     int   // 通过普通命令入口分发的业务请求
+	pipelines    []int // 按分发顺序记录业务 Pipeline 的命令数
+	setupBatches int   // 由握手、维护通知协商或客户端身份声明组成的批次
 }
 
 // DialHook 不改变 Redis 建连行为。
@@ -105,20 +114,100 @@ func (*roundTripCountingHook) DialHook(next redis.DialHook) redis.DialHook { ret
 // ProcessHook 统计一次普通命令批次。
 func (h *roundTripCountingHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 	return func(ctx context.Context, cmd redis.Cmder) error {
-		h.roundTrips.Add(1)
+		h.record([]redis.Cmder{cmd}, false)
 		return next(ctx, cmd)
 	}
 }
 
-// ProcessPipelineHook 同时观测网络批次和命令峰值，检查拆批是否有界。
+// ProcessPipelineHook 记录完整批次，区分业务拆批与新连接的身份声明。
 func (h *roundTripCountingHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
 	return func(ctx context.Context, cmds []redis.Cmder) error {
-		h.roundTrips.Add(1)
-		count := int64(len(cmds))
-		// 多个请求可能并发上报，较小批次不能覆盖已观测到的峰值。
-		for current := h.maxCommands.Load(); count > current && !h.maxCommands.CompareAndSwap(current, count); current = h.maxCommands.Load() {
-		}
+		h.record(cmds, true)
 		return next(ctx, cmds)
+	}
+}
+
+// record 只排除全部由连接初始化命令组成的批次，混有业务命令时仍计入业务。
+func (h *roundTripCountingHook) record(cmds []redis.Cmder, pipeline bool) {
+	setup := len(cmds) > 0
+	for _, cmd := range cmds {
+		switch cmd.Name() {
+		case "hello":
+			continue
+		case "client":
+			args := cmd.Args()
+			if len(args) > 1 {
+				// 只匹配已知的连接子命令，保留其它 CLIENT 请求的业务计数。
+				switch args[1] {
+				case "setinfo", "maint_notifications":
+					continue
+				}
+			}
+		}
+		setup = false
+		break
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	switch {
+	case setup:
+		h.trips.setupBatches++
+	case pipeline:
+		h.trips.pipelines = append(h.trips.pipelines, len(cmds))
+	default:
+		h.trips.commands++
+	}
+}
+
+// snapshot 返回当前计数和独立的批次切片，便于在后续故障断言前核对首次操作。
+func (h *roundTripCountingHook) snapshot() redisRoundTrips {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	trips := h.trips
+	trips.pipelines = slices.Clone(trips.pipelines)
+	return trips
+}
+
+// warmRedisPipeline 通过实际 Pipeline 预热连接，兼容客户端使用独立连接池的情况。
+func warmRedisPipeline(t *testing.T, client redis.UniversalClient) {
+	t.Helper()
+	_, err := client.Pipelined(t.Context(), func(pipe redis.Pipeliner) error {
+		pipe.Ping(t.Context())
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("warm Redis pipeline: %v", err)
+	}
+}
+
+// testRedisPipelineStates 为冷热场景分别创建客户端，预热命令不计入被测操作。
+func testRedisPipelineStates(t *testing.T, run func(*testing.T, *miniredis.Miniredis, *redis.Client, *roundTripCountingHook, bool)) {
+	t.Helper()
+	for _, state := range []string{"cold", "warm"} {
+		t.Run(state, func(t *testing.T) {
+			server := runStandaloneRedis(t)
+			client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+			t.Cleanup(func() { _ = client.Close() })
+			warm := state == "warm"
+			if warm {
+				warmRedisPipeline(t, client)
+			}
+			hook := &roundTripCountingHook{}
+			client.AddHook(hook)
+			run(t, server, client, hook, warm)
+		})
+	}
+}
+
+// assertPipelineBatches 核对完整业务批次，并确认冷连接确有握手、热连接复用了连接。
+func (h *roundTripCountingHook) assertPipelineBatches(t *testing.T, warm bool, want ...int) {
+	t.Helper()
+	got := h.snapshot()
+	if got.commands != 0 || !slices.Equal(got.pipelines, want) {
+		t.Fatalf("Redis business commands=%d pipeline sizes=%v, want 0 commands and %v", got.commands, got.pipelines, want)
+	}
+	if (got.setupBatches == 0) != warm {
+		t.Fatalf("Redis connection setup batches=%d, want zero only for a warm connection (warm=%t)", got.setupBatches, warm)
 	}
 }
 
@@ -137,33 +226,29 @@ func (s *deniedTopologyStore) DeletePatternGuarded(context.Context, string, int6
 	return 0, nil
 }
 
-// TestGetOrRefreshHitUsesOneRedisRoundTrip 验证默认无空 marker 的稳态 String 命中不会串行读取 generation。
+// TestGetOrRefreshHitUsesOneRedisRoundTrip 验证 String 命中只分发一次业务 Pipeline。
 func TestGetOrRefreshHitUsesOneRedisRoundTrip(t *testing.T) {
-	server := runStandaloneRedis(t)
-	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
-	t.Cleanup(func() { _ = client.Close() })
-	hook := &roundTripCountingHook{}
-	client.AddHook(hook)
-	manager, err := newTestManager(NewRedisStore(client), []Target{{Index: "snapshot-hit", Key: "snapshot-hit", Type: TypeString}})
-	if err != nil {
-		t.Fatalf("newTestManager() error = %v", err)
-	}
-	key := defaultPhysicalKey("snapshot-hit")
-	if err := client.Set(context.Background(), key, "value", time.Minute).Err(); err != nil {
-		t.Fatalf("Set() error = %v", err)
-	}
-	hook.roundTrips.Store(0)
-	var value string
-	result, err := manager.GetOrRefresh(context.Background(), key, &value)
-	if err != nil {
-		t.Fatalf("GetOrRefresh() error = %v", err)
-	}
-	if result.State != LookupStateHit || value != "value" {
-		t.Fatalf("result=%+v value=%q, want hit/value", result, value)
-	}
-	if calls := hook.roundTrips.Load(); calls != 1 {
-		t.Fatalf("Redis round trips = %d, want 1", calls)
-	}
+	testRedisPipelineStates(t, func(t *testing.T, server *miniredis.Miniredis, client *redis.Client, hook *roundTripCountingHook, warm bool) {
+		manager, err := newTestManager(NewRedisStore(client), []Target{{Index: "snapshot-hit", Key: "snapshot-hit", Type: TypeString}})
+		if err != nil {
+			t.Fatalf("newTestManager() error = %v", err)
+		}
+		// 直接准备服务端数据，避免 SET 让共用连接池的客户端失去冷连接条件。
+		key := defaultPhysicalKey("snapshot-hit")
+		if err := server.Set(key, "value"); err != nil {
+			t.Fatal(err)
+		}
+		server.SetTTL(key, time.Minute)
+		var value string
+		result, err := manager.GetOrRefresh(t.Context(), key, &value)
+		if err != nil {
+			t.Fatalf("GetOrRefresh() error = %v", err)
+		}
+		if result.State != LookupStateHit || value != "value" {
+			t.Fatalf("result=%+v value=%q, want hit/value", result, value)
+		}
+		hook.assertPipelineBatches(t, warm, 2)
+	})
 }
 
 // TestRefreshSnapshotRejectsOversizedFieldsBeforeRedis 验证快照优化不会绕过 Hash fields 单页硬上限。
@@ -181,14 +266,13 @@ func TestRefreshSnapshotRejectsOversizedFieldsBeforeRedis(t *testing.T) {
 	for index := range fields {
 		fields[index] = fmt.Sprintf("field-%d", index)
 	}
-	hook.roundTrips.Store(0)
 	var value map[string]string
 	_, err = manager.GetOrRefreshWithOptions(context.Background(), defaultPhysicalKey("snapshot-fields"), &value, LoadThroughOptions{Fields: fields})
 	if !stdErrors.Is(err, ErrCollectionTooLarge) {
 		t.Fatalf("GetOrRefreshWithOptions(oversized fields) error = %v, want ErrCollectionTooLarge", err)
 	}
-	if calls := hook.roundTrips.Load(); calls != 0 {
-		t.Fatalf("Redis round trips = %d, want 0 after local rejection", calls)
+	if trips := hook.snapshot(); trips.commands != 0 || len(trips.pipelines) != 0 || trips.setupBatches != 0 {
+		t.Fatalf("Redis round trips = %+v, want no communication after local rejection", trips)
 	}
 }
 
@@ -223,34 +307,22 @@ func TestStringRefreshSnapshotFailsClosedOnWrongType(t *testing.T) {
 
 // TestRedisStoreExistsMultiUsesBoundedPipelines 验证公开批量存在性读取不会构造无界 Pipeline。
 func TestRedisStoreExistsMultiUsesBoundedPipelines(t *testing.T) {
-	server := runStandaloneRedis(t)
-	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
-	t.Cleanup(func() { _ = client.Close() })
-	hook := &roundTripCountingHook{}
-	client.AddHook(hook)
-	store := NewRedisStore(client)
-	if err := client.Ping(context.Background()).Err(); err != nil {
-		t.Fatalf("Ping() error = %v", err)
-	}
-	hook.roundTrips.Store(0)
-	hook.maxCommands.Store(0)
-	keys := make([]string, defaultWriteBatchChunkSize*2+1)
-	for index := range keys {
-		keys[index] = fmt.Sprintf("exists-%d", index)
-	}
-	values, err := store.ExistsMulti(context.Background(), keys...)
-	if err != nil {
-		t.Fatalf("ExistsMulti() error = %v", err)
-	}
-	if len(values) != len(keys) {
-		t.Fatalf("ExistsMulti() result size = %d, want %d", len(values), len(keys))
-	}
-	if calls := hook.roundTrips.Load(); calls != 3 {
-		t.Fatalf("Redis round trips = %d, want 3 bounded pipelines", calls)
-	}
-	if maxCommands := hook.maxCommands.Load(); maxCommands != defaultWriteBatchChunkSize {
-		t.Fatalf("max pipeline commands = %d, want %d", maxCommands, defaultWriteBatchChunkSize)
-	}
+	testRedisPipelineStates(t, func(t *testing.T, _ *miniredis.Miniredis, client *redis.Client, hook *roundTripCountingHook, warm bool) {
+		store := NewRedisStore(client)
+		// 用固定的边界输入验证每批大小，避免实现常量回归时测试预期随之变化。
+		keys := make([]string, 513)
+		for index := range keys {
+			keys[index] = fmt.Sprintf("exists-%d", index)
+		}
+		values, err := store.ExistsMulti(t.Context(), keys...)
+		if err != nil {
+			t.Fatalf("ExistsMulti() error = %v", err)
+		}
+		if len(values) != len(keys) {
+			t.Fatalf("ExistsMulti() result size = %d, want %d", len(values), len(keys))
+		}
+		hook.assertPipelineBatches(t, warm, 256, 256, 1)
+	})
 }
 
 // TestRefreshSnapshotDoesNotBypassDecoratedRead 验证内部快照优化不会绕过外部 Store 的公开 Read 实现。
