@@ -3,10 +3,12 @@ package tablecache
 import (
 	"context"
 	"math"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Is999/go-utils/errors"
@@ -268,13 +270,15 @@ func (h *prefixManifestExpiryHook) ProcessHook(next redis.ProcessHook) redis.Pro
 
 // TestManagerPrefixCommitAllowsConcurrentLoaders 验证全量 Loader 不阻塞单 key Loader，提交仍按代际串行。
 func TestManagerPrefixCommitAllowsConcurrentLoaders(t *testing.T) {
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 	server := runStandaloneRedis(t)
 	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
 	store := &blockingPrefixReplaceStore{
-		RedisStore:     NewRedisStore(client),
-		replaceStarted: make(chan struct{}),
-		replaceRelease: make(chan struct{}),
+		lockContentionStore: &lockContentionStore{RedisStore: NewRedisStore(client), contended: make(chan struct{})},
+		replaceStarted:      make(chan struct{}),
+		replaceRelease:      make(chan struct{}),
 	}
 	metrics := &recordingMetrics{}
 	fullStarted := make(chan struct{})
@@ -289,12 +293,16 @@ func TestManagerPrefixCommitAllowsConcurrentLoaders(t *testing.T) {
 		Loader: func(ctx context.Context, params LoadParams) ([]Entry, error) {
 			if params.Key == defaultPhysicalKey("commit-race:") {
 				close(fullStarted)
-				<-fullRelease
+				if err := waitForRefreshSignal(ctx, fullRelease); err != nil {
+					return nil, err
+				}
 				return []Entry{{Key: defaultPhysicalKey("commit-race:1"), Value: "full"}}, nil
 			}
 			if singleCalls.Add(1) == 1 {
 				close(singleStarted)
-				<-singleRelease
+				if err := waitForRefreshSignal(ctx, singleRelease); err != nil {
+					return nil, err
+				}
 				return []Entry{{Key: params.Key, Value: "stale"}}, nil
 			}
 			return []Entry{{Key: params.Key, Value: "fresh"}}, nil
@@ -303,9 +311,12 @@ func TestManagerPrefixCommitAllowsConcurrentLoaders(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newTestManager() error = %v", err)
 	}
+	store.lockKey = manager.lockKey(manager.prefixCommitLockName(manager.prefixTargets[0]))
 	fullDone := make(chan error, 1)
 	go func() { fullDone <- manager.RefreshByKey(ctx, defaultPhysicalKey("commit-race:")) }()
-	<-fullStarted
+	if err := waitForRefreshSignal(ctx, fullStarted); err != nil {
+		t.Fatalf("full Loader did not start: %v", err)
+	}
 	singleDone := make(chan error, 1)
 	go func() { singleDone <- manager.RefreshByKey(ctx, defaultPhysicalKey("commit-race:1")) }()
 	select {
@@ -314,8 +325,14 @@ func TestManagerPrefixCommitAllowsConcurrentLoaders(t *testing.T) {
 		t.Fatal("single loader did not enter while full loader was blocked")
 	}
 	close(fullRelease)
-	<-store.replaceStarted
+	if err := waitForRefreshSignal(ctx, store.replaceStarted); err != nil {
+		t.Fatalf("full refresh did not start replacing the prefix: %v", err)
+	}
 	close(singleRelease)
+	// 先确认单项提交确实遇到全量持有的提交锁，再检查它仍未完成。
+	if err := waitForRefreshSignal(ctx, store.contended); err != nil {
+		t.Fatalf("single refresh did not contend for the commit lock: %v", err)
+	}
 	select {
 	case err := <-singleDone:
 		t.Fatalf("single refresh committed during full replace: %v", err)
@@ -403,9 +420,11 @@ func TestManagerFullStartEpochWaitsForSingleCommit(t *testing.T) {
 
 // TestManagerDeleteByKeyInvalidatesFullSnapshot 验证成员删除返回后，加载中的旧全量快照不能复活该 key。
 func TestManagerDeleteByKeyInvalidatesFullSnapshot(t *testing.T) {
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 	server := runStandaloneRedis(t)
 	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
 	started := make(chan struct{})
 	release := make(chan struct{})
 	manager, err := newTestManager(NewRedisStore(client), []Target{{
@@ -414,7 +433,9 @@ func TestManagerDeleteByKeyInvalidatesFullSnapshot(t *testing.T) {
 		Type:  TypeString,
 		Loader: func(ctx context.Context, params LoadParams) ([]Entry, error) {
 			close(started)
-			<-release
+			if err := waitForRefreshSignal(ctx, release); err != nil {
+				return nil, err
+			}
 			return []Entry{{Key: defaultPhysicalKey("delete-full:1"), Value: "stale"}}, nil
 		},
 	}})
@@ -426,7 +447,9 @@ func TestManagerDeleteByKeyInvalidatesFullSnapshot(t *testing.T) {
 	}
 	refreshDone := make(chan error, 1)
 	go func() { refreshDone <- manager.RefreshByKey(ctx, defaultPhysicalKey("delete-full:")) }()
-	<-started
+	if err := waitForRefreshSignal(ctx, started); err != nil {
+		t.Fatalf("full Loader did not start: %v", err)
+	}
 	if err := manager.DeleteByKey(ctx, defaultPhysicalKey("delete-full:1")); err != nil {
 		t.Fatalf("DeleteByKey() error = %v", err)
 	}
@@ -441,9 +464,11 @@ func TestManagerDeleteByKeyInvalidatesFullSnapshot(t *testing.T) {
 
 // TestManagerDeleteByPrefixInvalidatesSingleCommit 验证前缀删除可在线程加载期间完成并阻断旧提交。
 func TestManagerDeleteByPrefixInvalidatesSingleCommit(t *testing.T) {
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 	server := runStandaloneRedis(t)
 	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
 	started := make(chan struct{})
 	release := make(chan struct{})
 	manager, err := newTestManager(NewRedisStore(client), []Target{{
@@ -452,7 +477,9 @@ func TestManagerDeleteByPrefixInvalidatesSingleCommit(t *testing.T) {
 		Type:  TypeString,
 		Loader: func(ctx context.Context, params LoadParams) ([]Entry, error) {
 			close(started)
-			<-release
+			if err := waitForRefreshSignal(ctx, release); err != nil {
+				return nil, err
+			}
 			return []Entry{{Key: params.Key, Value: "stale"}}, nil
 		},
 	}})
@@ -461,7 +488,9 @@ func TestManagerDeleteByPrefixInvalidatesSingleCommit(t *testing.T) {
 	}
 	refreshDone := make(chan error, 1)
 	go func() { refreshDone <- manager.RefreshByKey(ctx, defaultPhysicalKey("delete-prefix:1")) }()
-	<-started
+	if err := waitForRefreshSignal(ctx, started); err != nil {
+		t.Fatalf("single Loader did not start: %v", err)
+	}
 	if err := manager.DeleteByPrefix(ctx, defaultPhysicalKey("delete-prefix:")); err != nil {
 		t.Fatalf("DeleteByPrefix() error = %v", err)
 	}
@@ -652,17 +681,21 @@ func TestManagerPrefixReplaceFailurePreservesOldData(t *testing.T) {
 
 // TestManagerEmptyFullRefreshMarksCompletion 验证空全量快照仍可让跨实例waiter复用完成状态。
 func TestManagerEmptyFullRefreshMarksCompletion(t *testing.T) {
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 	server := runStandaloneRedis(t)
-	redisStore := NewRedisStore(redis.NewClient(&redis.Options{Addr: server.Addr()}))
-	store := &prefixAttemptStore{RedisStore: redisStore, lockKey: tablecacheMetaKey("rebuild:lock", defaultPhysicalKey("empty-full:")), second: make(chan struct{})}
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	store := &lockContentionStore{RedisStore: NewRedisStore(client), contended: make(chan struct{})}
 	started := make(chan struct{})
 	release := make(chan struct{})
 	var calls atomic.Int64
 	loader := func(ctx context.Context, params LoadParams) ([]Entry, error) {
 		if calls.Add(1) == 1 {
 			close(started)
-			<-release
+			if err := waitForRefreshSignal(ctx, release); err != nil {
+				return nil, err
+			}
 		}
 		return nil, nil
 	}
@@ -674,12 +707,18 @@ func TestManagerEmptyFullRefreshMarksCompletion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newTestManager(2) error = %v", err)
 	}
+	store.lockKey = manager1.lockKey(defaultPhysicalKey("empty-full:"))
 	firstDone := make(chan error, 1)
 	go func() { firstDone <- manager1.RefreshByKey(ctx, defaultPhysicalKey("empty-full:")) }()
-	<-started
+	if err := waitForRefreshSignal(ctx, started); err != nil {
+		t.Fatalf("first full Loader did not start: %v", err)
+	}
 	secondDone := make(chan error, 1)
 	go func() { secondDone <- manager2.RefreshByKey(ctx, defaultPhysicalKey("empty-full:")) }()
-	<-store.second
+	// 第二个 Manager 确实观察到首个 owner 后才能放行，否则可能直接获得已释放的锁。
+	if err := waitForRefreshSignal(ctx, store.contended); err != nil {
+		t.Fatalf("second full refresh did not contend for the lock: %v", err)
+	}
 	close(release)
 	if err := <-firstDone; err != nil {
 		t.Fatalf("first full refresh error = %v", err)
@@ -754,11 +793,13 @@ func TestManagerPrefixReplaceRequiresSafeStore(t *testing.T) {
 func TestManagerReportsPrefixDeleteCapabilityAccurately(t *testing.T) {
 	server := runStandaloneRedis(t)
 	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	metrics := &recordingMetrics{}
 	manager, err := newTestManager(&basicStore{Store: NewRedisStore(client)}, []Target{{
 		Index: "unsupported-delete",
 		Key:   "unsupported-delete:",
 		Type:  TypeString,
-	}})
+	}}, WithMetrics(metrics))
 	if err != nil {
 		t.Fatalf("newTestManager() error = %v", err)
 	}
@@ -766,19 +807,26 @@ func TestManagerReportsPrefixDeleteCapabilityAccurately(t *testing.T) {
 	if !errors.Is(err, ErrPrefixDeleteUnsupported) {
 		t.Fatalf("DeleteByPrefix() error = %v, want ErrPrefixDeleteUnsupported", err)
 	}
+	if got := metrics.scanFallback.Load(); got != 0 {
+		t.Fatalf("scan fallback count = %d without SCAN support", got)
+	}
 }
 
-// flightWaitContext 只用于显式刷新测试：该调用链首次读取 Done 时已从 DoChan 返回，证明 waiter 已加入 flight。
+// flightWaitContext 在 DoChan 返回后的首次 Done 调用通知测试方，证明 waiter 已加入 flight。
 type flightWaitContext struct {
 	context.Context
-	joined      chan struct{} // joined 在进入 singleflight 结果等待时关闭，不能用于存在更早 Done 读取的调用链。
-	once        sync.Once     // once 允许后续重试和内部超时上下文重复读取 Done。
-	retryJoined chan struct{} // retryJoined 可选，仅用于首轮已加入的 waiter；第二次 Done 读取表明已注册重试 flight。
-	doneCalls   atomic.Int64  // doneCalls 允许重试 leader 创建子上下文时并发读取 Done。
+	joined         chan struct{} // joined 在进入 singleflight 结果等待时关闭。
+	lookupTriggers *atomic.Int64 // lookupTriggers 用于同实例的第二次读穿，排除初读 Redis 期间的 Done 调用。
+	once           sync.Once     // once 允许后续重试和内部超时上下文重复读取 Done。
+	retryJoined    chan struct{} // retryJoined 可选，仅用于首轮已加入的 waiter；第二次 Done 读取表明已注册重试 flight。
+	doneCalls      atomic.Int64  // doneCalls 允许重试 leader 创建子上下文时并发读取 Done。
 }
 
 // Done 保留原上下文的取消信号，只额外发布一次已加入 flight 的同步通知。
 func (c *flightWaitContext) Done() <-chan struct{} {
+	if c.lookupTriggers != nil && c.lookupTriggers.Load() < 2 {
+		return c.Context.Done()
+	}
 	c.once.Do(func() { close(c.joined) })
 	if c.retryJoined != nil && c.doneCalls.Add(1) == 2 {
 		close(c.retryJoined)
@@ -788,6 +836,325 @@ func (c *flightWaitContext) Done() <-chan struct{} {
 
 // TestManagerSingleflightWaiterRetriesAfterLeaderCancel 验证 leader ctx 取消不会污染仍存活 waiter。
 func TestManagerSingleflightWaiterRetriesAfterLeaderCancel(t *testing.T) {
+	t.Run("plain", func(t *testing.T) { testLeaderCancellation(t, nil) })
+	t.Run("custom_cause", func(t *testing.T) {
+		testLeaderCancellation(t, errors.New("leader disconnected"))
+	})
+	t.Run("upstream_lock_lost", func(t *testing.T) {
+		// 上游操作丢锁只取消发起方，本轮刷新锁仍归当前 Manager。
+		testLeaderCancellation(t, errors.Wrapf(ErrRefreshLockLost, "upstream"))
+	})
+	t.Run("slice_cause", func(t *testing.T) {
+		testLeaderCancellation(t, cancellationDetails{"connection closed"})
+	})
+}
+
+// cancellationDetails 模拟携带多条诊断信息、不能直接用等号比较的取消原因。
+type cancellationDetails []string
+
+// Error 返回本次取消的诊断信息。
+func (d cancellationDetails) Error() string { return strings.Join(d, ", ") }
+
+// boxedCancellation 的类型可比较，字段中的切片值却不可比较。
+type boxedCancellation struct{ detail any }
+
+// Error 故意使用固定文本，验证归因不依赖错误消息。
+func (boxedCancellation) Error() string { return "caller stopped" }
+
+// cancelAcquireStore 在等待者已加入后取消首个请求，模拟抢锁或持锁变更原样透传取消原因。
+type cancelAcquireStore struct {
+	neverOwnedStore
+	cancel          context.CancelCauseFunc
+	cause           error
+	started, joined chan struct{}
+	attempts        atomic.Int32
+	onMutation      bool // onMutation 将取消点从首次抢锁推迟到持锁后清理旧标记。
+}
+
+// cancelFirst 在第二个调用加入后取消首轮，避免两个独立任务掩盖错误归因。
+func (s *cancelAcquireStore) cancelFirst(ctx context.Context) error {
+	close(s.started)
+	if err := waitForRefreshSignal(ctx, s.joined); err != nil {
+		return err
+	}
+	s.cancel(s.cause)
+	return context.Cause(ctx)
+}
+
+// AcquireRefreshLock 在抢锁场景拒绝首轮，其余情况授予锁。
+func (s *cancelAcquireStore) AcquireRefreshLock(ctx context.Context, _, _ string, _ time.Duration) (bool, string, error) {
+	if s.attempts.Add(1) == 1 && !s.onMutation {
+		return false, "", s.cancelFirst(ctx)
+	}
+	return true, "", nil
+}
+
+// ApplyMutation 只在首轮持锁时模拟由上游取消导致的变更中止。
+func (s *cancelAcquireStore) ApplyMutation(ctx context.Context, _ StoreMutation) error {
+	if s.onMutation && s.attempts.Load() == 1 {
+		return s.cancelFirst(ctx)
+	}
+	return nil
+}
+
+// RefreshLock 允许重试提交。
+func (*cancelAcquireStore) RefreshLock(context.Context, string, string, time.Duration) (bool, error) {
+	return true, nil
+}
+
+// TestManagerSingleflightAcquireCause 验证仍存活的请求可在发起者退出后重新获得锁。
+func TestManagerSingleflightAcquireCause(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		cause      error
+		onMutation bool
+	}{
+		{"standard", context.Canceled, false},
+		{"lock_sentinel", ErrRefreshLockLost, false},
+		{"wrapped_lock_sentinel", errors.Wrapf(ErrRefreshLockLost, "upstream"), false},
+		{"mutation_lock_sentinel", ErrRefreshLockLost, true},
+		{"mutation_wrapped_lock_sentinel", errors.Wrapf(ErrRefreshLockLost, "upstream"), true},
+		{"mutation_inherited_loss", errors.Wrapf(&lockFailure{ErrRefreshLockLost}, "outer refresh"), true},
+		{"pointer", errors.New("closed"), false},
+		{"slice", cancellationDetails{"closed"}, false},
+		{"boxed", boxedCancellation{[]string{"closed"}}, false},
+		{"joined", errors.Join(cancellationDetails{"closed"}, errors.New("caller stopped")), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, stop := context.WithTimeout(t.Context(), 4*time.Second)
+			defer stop()
+			first, cancel := context.WithCancelCause(ctx)
+			defer cancel(nil)
+			s := &cancelAcquireStore{cancel: cancel, cause: tc.cause, started: make(chan struct{}), joined: make(chan struct{}), onMutation: tc.onMutation}
+			var calls atomic.Int32
+			m, err := NewManager(s, []Target{{Key: "cause", Type: TypeString, Loader: func(_ context.Context, p LoadParams) ([]Entry, error) {
+				calls.Add(1)
+				return []Entry{{Key: p.Key, Value: "fresh"}}, nil
+			}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- m.RefreshByKey(first, "tc:cause") }()
+			if err := waitForRefreshSignal(ctx, s.started); err != nil {
+				t.Fatal(err)
+			}
+			waiter := &flightWaitContext{Context: ctx, joined: s.joined}
+			waitErr := m.RefreshByKey(waiter, "tc:cause")
+			select {
+			case leader := <-done:
+				if !errors.Is(leader, context.Canceled) || waitErr != nil || s.attempts.Load() != 2 || calls.Load() != 1 {
+					t.Fatalf("leader=%v waiter=%v locks=%d loads=%d", leader, waitErr, s.attempts.Load(), calls.Load())
+				}
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+		})
+	}
+}
+
+// canceledOperation 模拟将自有错误映射到标准取消信号的存储适配器。
+type canceledOperation struct{ error }
+
+// Unwrap 保留底层错误。
+func (e canceledOperation) Unwrap() error { return e.error }
+
+// Is 声明该次操作由取消中止。
+func (e canceledOperation) Is(target error) bool { return target == context.Canceled }
+
+// TestCancellationKeepsStoreFailure 拒绝把独立失败或混合错误当成调用方退出。
+func TestCancellationKeepsStoreFailure(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(t.Context())
+	cause := boxedCancellation{[]string{"closed"}}
+	cancel(cause)
+	other := boxedCancellation{[]string{"storage failed"}}
+	if !causedByContext(ctx, canceledOperation{errors.New("interrupted")}) {
+		t.Fatal("lost cancellation reported by the wrapper")
+	}
+	for _, err := range []error{other, errors.Join(context.Canceled, other), errors.Join(cause, other)} {
+		if causedByContext(ctx, err) {
+			t.Fatalf("lost store failure: %v", err)
+		}
+	}
+}
+
+// cancelCommitStore 在成员 Loader 完成、提交锁已获得时模拟发起方退出。
+type cancelCommitStore struct {
+	*RedisStore
+	commitKey string                  // commitKey 只匹配前缀提交锁，排除成员刷新锁。
+	cancel    context.CancelCauseFunc // cancel 只结束首次请求。
+	locks     atomic.Int32            // locks 区分代际采样与写回两次加锁。
+}
+
+// AcquireRefreshLock 让提交前的代际检查收到不可比较的取消原因。
+func (s *cancelCommitStore) AcquireRefreshLock(ctx context.Context, key, owner string, ttl time.Duration) (bool, string, error) {
+	locked, observed, err := s.RedisStore.AcquireRefreshLock(ctx, key, owner, ttl)
+	if err == nil && locked && key == s.commitKey && s.locks.Add(1) == 2 {
+		s.cancel(cancellationDetails{"closed before commit"})
+	}
+	return locked, observed, err
+}
+
+// TestManagerSingleflightCancelBeforeCommit 验证取消原因不会从代际检查泄露给存活的等待者。
+func TestManagerSingleflightCancelBeforeCommit(t *testing.T) {
+	ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	leader, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	server := runStandaloneRedis(t)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	store := &cancelCommitStore{RedisStore: NewRedisStore(client), cancel: cancel}
+	waiter := &flightWaitContext{Context: ctx, joined: make(chan struct{})}
+	started := make(chan struct{})
+	var calls atomic.Int32
+	manager, err := newTestManager(store, []Target{{Key: "before-commit:", Type: TypeString,
+		Loader: func(ctx context.Context, params LoadParams) ([]Entry, error) {
+			if calls.Add(1) == 1 {
+				close(started)
+				if err := waitForRefreshSignal(ctx, waiter.joined); err != nil {
+					return nil, err
+				}
+				return []Entry{{Key: params.Key, Value: "stale"}}, nil
+			}
+			return []Entry{{Key: params.Key, Value: "fresh"}}, nil
+		},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.commitKey = manager.lockKey(manager.prefixCommitLockName(manager.prefixTargets[0]))
+	key := defaultPhysicalKey("before-commit:1")
+	done := make(chan error, 1)
+	go func() { done <- manager.RefreshByKey(leader, key) }()
+	if err := waitForRefreshSignal(ctx, started); err != nil {
+		t.Fatal(err)
+	}
+	waitErr := manager.RefreshByKey(waiter, key)
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("leader error = %v, want cancellation", err)
+	}
+	if got := client.Get(ctx, key).Val(); waitErr != nil || got != "fresh" || calls.Load() != 2 {
+		t.Fatalf("waiter error=%v, value=%q, calls=%d, want nil, fresh, 2", waitErr, got, calls.Load())
+	}
+}
+
+// cancelOwnerCheckStore 在提交前复核锁归属时取消发起方，可在实际取消错误上叠加独立故障。
+type cancelOwnerCheckStore struct {
+	*RedisStore
+	cancel   context.CancelFunc // cancel 只绑定首次请求，重试使用等待者自己的上下文。
+	canceled atomic.Bool        // canceled 记录首次锁校验是否观察到请求取消。
+	failure  error              // failure 只在模拟 Store 同时报告独立故障时设置。
+}
+
+// RefreshLock 只取消发起方，重复调用 cancel 不影响等待者的锁校验。
+func (s *cancelOwnerCheckStore) RefreshLock(ctx context.Context, key, owner string, ttl time.Duration) (bool, error) {
+	s.cancel()
+	if s.failure == ErrRefreshLockLost && ctx.Err() != nil {
+		// 同时发生独立的 owner 变化，不能把 Store 明确的 false 当作取消错误。
+		s.canceled.Store(true)
+		return false, nil
+	}
+	ok, err := s.RedisStore.RefreshLock(ctx, key, owner, ttl)
+	if errors.Is(err, context.Canceled) {
+		s.canceled.Store(true)
+		if s.failure != nil {
+			return false, errors.Join(err, s.failure)
+		}
+	}
+	return ok, err
+}
+
+// TestManagerSingleflightCancelDuringOwnerCheck 验证提交前的锁校验被取消时，存活的等待者能重试写回。
+func TestManagerSingleflightCancelDuringOwnerCheck(t *testing.T) {
+	server := runStandaloneRedis(t)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	t.Run("caller_only", func(t *testing.T) {
+		testCancelDuringOwnerCheck(t, client, defaultKeyPrefix, nil)
+	})
+	t.Run("with_store_error", func(t *testing.T) {
+		testCancelDuringOwnerCheck(t, client, "tc:failure:", errors.New("independent store error"))
+	})
+	t.Run("upstream_and_owner_mismatch", func(t *testing.T) {
+		testCancelDuringOwnerCheck(t, client, "tc:mismatch:", ErrRefreshLockLost)
+	})
+}
+
+// testCancelDuringOwnerCheck 使用调用方的命名空间和客户端，在模拟与真实 Redis 上复现同一取消时序。
+func testCancelDuringOwnerCheck(t *testing.T, client redis.UniversalClient, prefix string, failure error) {
+	t.Helper()
+	ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	leader, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	var cause error
+	if failure == ErrRefreshLockLost {
+		cause = ErrRefreshLockLost
+	}
+	store := &cancelOwnerCheckStore{RedisStore: NewRedisStore(client), cancel: func() { cancel(cause) }, failure: failure}
+	waiter := &flightWaitContext{Context: ctx, joined: make(chan struct{})}
+	started := make(chan struct{})
+	var calls atomic.Int32
+	target := Target{
+		Key: "cancel-check", Type: TypeString, TTL: time.Minute,
+		Loader: func(ctx context.Context, params LoadParams) ([]Entry, error) {
+			// 等待者加入首轮后才进入锁校验，排除两个请求各自独立回源的情况。
+			if calls.Add(1) == 1 {
+				close(started)
+				if err := waitForRefreshSignal(ctx, waiter.joined); err != nil {
+					return nil, err
+				}
+				return []Entry{{Key: params.Key, Value: "stale"}}, nil
+			}
+			// 首次校验取消后不能留下写入，避免重试的成功值掩盖短暂的错误提交。
+			if err := client.Get(ctx, params.Key).Err(); !errors.Is(err, redis.Nil) {
+				return nil, errors.Errorf("expected missing key before retry, got %v", err)
+			}
+			return []Entry{{Key: params.Key, Value: "fresh"}}, nil
+		},
+	}
+	// 首次定时续期晚于测试预算，确保取消发生在提交前的主动校验。
+	manager, err := NewManager(store, []Target{target}, WithKeyPrefix(prefix), WithLockTTL(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := prefix + target.Key
+	done := make(chan error, 1)
+	go func() { done <- manager.RefreshByKey(leader, key) }()
+	if err := waitForRefreshSignal(ctx, started); err != nil {
+		t.Fatal(err)
+	}
+	waitErr := manager.RefreshByKey(waiter, key)
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) || !store.canceled.Load() {
+			t.Fatalf("leader error = %v, RedisStore canceled = %v, want both canceled", err, store.canceled.Load())
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if failure != nil {
+		// 独立存储故障必须保留并停止重试，不能被发起方同时取消掩盖。
+		if !errors.Is(waitErr, failure) || !errors.Is(waitErr, ErrRefreshLockLost) || calls.Load() != 1 {
+			t.Fatalf("waiter error=%v, Loader calls=%d, want store failure and no retry", waitErr, calls.Load())
+		}
+		if err := client.Get(ctx, key).Err(); !errors.Is(err, redis.Nil) {
+			t.Fatalf("key after failed owner check: %v, want redis.Nil", err)
+		}
+		return
+	}
+	if waitErr != nil || calls.Load() != 2 {
+		t.Fatalf("waiter error = %v, loader calls = %d, want nil, 2", waitErr, calls.Load())
+	}
+	if got, err := client.Get(ctx, key).Result(); err != nil || got != "fresh" {
+		t.Fatalf("cache after retry = %q, %v, want fresh", got, err)
+	}
+}
+
+// testLeaderCancellation 等 waiter 合入首轮后再取消 leader，检查不同取消原因下的重试和写回。
+func testLeaderCancellation(t *testing.T, cause error) {
+	t.Helper()
 	server := runStandaloneRedis(t)
 	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
 	t.Cleanup(func() { _ = client.Close() })
@@ -812,8 +1179,8 @@ func TestManagerSingleflightWaiterRetriesAfterLeaderCancel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newTestManager() error = %v", err)
 	}
-	leaderCtx, cancel := context.WithCancel(testCtx)
-	defer cancel()
+	leaderCtx, cancel := context.WithCancelCause(testCtx)
+	defer cancel(nil)
 	leaderDone := make(chan error, 1)
 	go func() { leaderDone <- manager.RefreshByKey(leaderCtx, defaultPhysicalKey("flight-cancel")) }()
 	select {
@@ -829,7 +1196,8 @@ func TestManagerSingleflightWaiterRetriesAfterLeaderCancel(t *testing.T) {
 	case <-testCtx.Done():
 		t.Fatal("waiter did not join the first flight")
 	}
-	cancel()
+	// 非空 cause 与 context.Canceled 无关，waiter 仍须按首个请求的取消状态重试。
+	cancel(cause)
 	select {
 	case err := <-leaderDone:
 		if !errors.Is(err, context.Canceled) {
@@ -848,6 +1216,96 @@ func TestManagerSingleflightWaiterRetriesAfterLeaderCancel(t *testing.T) {
 	}
 	if calls.Load() != 2 {
 		t.Fatalf("loader calls = %d, want 2", calls.Load())
+	}
+	if got, err := client.Get(testCtx, defaultPhysicalKey("flight-cancel")).Result(); err != nil || got != "ok" {
+		t.Fatalf("cache after retry = %q, %v, want ok", got, err)
+	}
+}
+
+// firstRefreshMetrics 在首轮释放刷新锁后、向本地等待者分发结果前控制测试时序。
+type firstRefreshMetrics struct {
+	recordingMetrics
+	first func() // 仅首轮执行，后续刷新可独立完成。
+}
+
+// RecordRefresh 用原子计数区分首轮，避免首轮暂停时连带阻塞其他回源。
+func (m *firstRefreshMetrics) RecordRefresh(context.Context, string, string, time.Duration) {
+	if m.refresh.Add(1) == 1 {
+		m.first()
+	}
+}
+
+// loaderErrorMetrics 在回源报错时取消发起方，模拟独立的调用方生命周期。
+type loaderErrorMetrics struct {
+	recordingMetrics
+	cancel context.CancelFunc // cancel 只结束首个请求，等待者继续等待原始错误。
+}
+
+// RecordLoaderError 在数据源返回错误后、释放刷新锁前结束首个请求。
+func (m *loaderErrorMetrics) RecordLoaderError(context.Context, string, error) { m.cancel() }
+
+// TestManagerSingleflightPreservesLoaderDeadlineAfterLeaderCancel 验证清理期间取消不会把数据源超时变成重试。
+func TestManagerSingleflightPreservesLoaderDeadlineAfterLeaderCancel(t *testing.T) {
+	testIndependentLoaderFailure(t, context.DeadlineExceeded, false)
+}
+
+// TestManagerSingleflightPreservesLoaderCancellation 验证上报回源指标时取消不会掩盖数据源自身的取消。
+func TestManagerSingleflightPreservesLoaderCancellation(t *testing.T) {
+	testIndependentLoaderFailure(t, context.Canceled, true)
+}
+
+// testIndependentLoaderFailure 控制数据源先失败、请求随后取消，等待者应收到数据源的原始错误。
+func testIndependentLoaderFailure(t *testing.T, failure error, cancelOnLoaderError bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	server := runStandaloneRedis(t)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	leaderCtx, cancelLeader := context.WithCancel(ctx)
+	defer cancelLeader()
+	var metrics Metrics = &firstRefreshMetrics{first: cancelLeader}
+	if cancelOnLoaderError {
+		metrics = &loaderErrorMetrics{cancel: cancelLeader}
+	}
+	waiter := &flightWaitContext{Context: ctx, joined: make(chan struct{})}
+	started := make(chan struct{})
+	var calls atomic.Int64
+	manager, err := newTestManager(NewRedisStore(client), []Target{{
+		Key: "loader-deadline", Type: TypeString,
+		Loader: func(loaderCtx context.Context, params LoadParams) ([]Entry, error) {
+			// 错误重试会留下可观察的写入，不能仅凭最终错误判定未重试。
+			if calls.Add(1) != 1 {
+				return []Entry{{Key: params.Key, Value: "unexpected-retry"}}, nil
+			}
+			close(started)
+			// 等待者加入后，先返回独立的数据源错误，后续指标回调才会取消请求。
+			if err := waitForRefreshSignal(loaderCtx, waiter.joined); err != nil {
+				return nil, err
+			}
+			return nil, failure
+		},
+	}}, WithMetrics(metrics))
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := defaultPhysicalKey("loader-deadline")
+	leaderDone := make(chan error, 1)
+	go func() { leaderDone <- manager.RefreshByKey(leaderCtx, key) }()
+	if err := waitForRefreshSignal(ctx, started); err != nil {
+		t.Fatalf("leader did not enter Loader: %v", err)
+	}
+	waiterErr := manager.RefreshByKey(waiter, key)
+	// 发起方可能先收到自身取消或数据源错误，等待者只应看到数据源错误。
+	leaderErr := <-leaderDone
+	if !errors.Is(leaderErr, context.Canceled) && !errors.Is(leaderErr, failure) {
+		t.Errorf("leader error = %v, want cancellation or %v", leaderErr, failure)
+	}
+	if leaderCtx.Err() != context.Canceled || ctx.Err() != nil || !errors.Is(waiterErr, failure) {
+		t.Errorf("leader ctx = %v, waiter ctx = %v, waiter error = %v, want canceled/live/%v", leaderCtx.Err(), ctx.Err(), waiterErr, failure)
+	}
+	if got := calls.Load(); got != 1 || server.Exists(key) {
+		t.Fatalf("Loader calls = %d, cached = %v, want one call and no write", got, server.Exists(key))
 	}
 }
 
@@ -1343,10 +1801,13 @@ func TestFieldsIDSeparatesDelimiterContent(t *testing.T) {
 	}
 }
 
-// TestManagerLoaderBulkheadBoundsConcurrency 验证全局回源上限和等待槽位取消。
+// TestManagerLoaderBulkheadBoundsConcurrency 验证同一 Manager 的回源上限和等待槽位取消。
 func TestManagerLoaderBulkheadBoundsConcurrency(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 	server := runStandaloneRedis(t)
 	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
 	started := make(chan struct{})
 	release := make(chan struct{})
 	var calls atomic.Int64
@@ -1358,7 +1819,9 @@ func TestManagerLoaderBulkheadBoundsConcurrency(t *testing.T) {
 		Loader: func(ctx context.Context, params LoadParams) ([]Entry, error) {
 			calls.Add(1)
 			startedOnce.Do(func() { close(started) })
-			<-release
+			if err := waitForRefreshSignal(ctx, release); err != nil {
+				return nil, err
+			}
 			return []Entry{{Key: params.Key, Value: "ok"}}, nil
 		},
 	}}, WithLoaderConcurrency(1))
@@ -1366,10 +1829,12 @@ func TestManagerLoaderBulkheadBoundsConcurrency(t *testing.T) {
 		t.Fatalf("newTestManager() error = %v", err)
 	}
 	firstDone := make(chan error, 1)
-	go func() { firstDone <- manager.RefreshByKey(context.Background(), defaultPhysicalKey("bulkhead:1")) }()
-	<-started
-	secondCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancel()
+	go func() { firstDone <- manager.RefreshByKey(ctx, defaultPhysicalKey("bulkhead:1")) }()
+	if err := waitForRefreshSignal(ctx, started); err != nil {
+		t.Fatalf("first Loader did not start: %v", err)
+	}
+	secondCtx, cancelSecond := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer cancelSecond()
 	if err := manager.RefreshByKey(secondCtx, defaultPhysicalKey("bulkhead:2")); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("second RefreshByKey() error = %v, want deadline exceeded", err)
 	}
@@ -1767,6 +2232,38 @@ func TestRefreshWriteEntriesDoesNotDuplicateEmptyCollection(t *testing.T) {
 	}
 }
 
+// TestPrefixSnapshotMarkerOrder 验证普通条目和空集合各自保序，压紧快照不影响 Loader 持有的切片。
+func TestPrefixSnapshotMarkerOrder(t *testing.T) {
+	manager := &Manager{}
+	target := Target{Index: "mixed", Key: "tc:mixed:", Type: TypeList}
+	source := []Entry{
+		{Key: "tc:mixed:1", Value: []string{}, TTL: time.Minute, Jitter: time.Second},
+		{Key: "tc:mixed:2", Value: []string{"second"}},
+		{Key: "tc:mixed:3", Value: []string{}},
+		{Key: "tc:mixed:4", Value: []string{"fourth"}},
+	}
+	entries, err := manager.normalizeRefreshEntries(target, target.Key, nil, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := manager.refreshWriteEntries(entries)
+	want := []string{"tc:mixed:2", "tc:mixed:4", manager.emptyCollectionKey("tc:mixed:1"), manager.emptyCollectionKey("tc:mixed:3")}
+	if len(got) != len(want) {
+		t.Fatalf("snapshot length = %d, want %d", len(got), len(want))
+	}
+	for i, key := range want {
+		if got[i].Key != key {
+			t.Errorf("snapshot[%d] key = %q, want %q", i, got[i].Key, key)
+		}
+	}
+	if got[2].Type != TypeString || got[2].TTL != time.Minute || got[2].Jitter != time.Second {
+		t.Errorf("marker lost expiry policy: %+v", got[2])
+	}
+	if source[0].Key != "tc:mixed:1" || source[0].Type != "" || source[2].Key != "tc:mixed:3" {
+		t.Errorf("mutated Loader entries: %+v", source)
+	}
+}
+
 // TestManagerIndexDisableInvalidatesReady 验证关闭索引期间的写入不会让后续实例复用旧ready。
 func TestManagerIndexDisableInvalidatesReady(t *testing.T) {
 	ctx := context.Background()
@@ -1819,6 +2316,426 @@ func TestManagerIndexDisableInvalidatesReady(t *testing.T) {
 	}
 }
 
+// rotatingOwnerStore 让首次抢锁稳定遇到正在处理该 key 的远端实例。
+type rotatingOwnerStore struct{ batchObservedStore }
+
+// AcquireRefreshLock 返回首个持锁者，后续换锁由 Read 按虚拟时钟呈现。
+func (*rotatingOwnerStore) AcquireRefreshLock(context.Context, string, string, time.Duration) (bool, string, error) {
+	return false, "0", nil
+}
+
+// TestManagerRefreshRetryAfterRelease 验证连续两次放锁却没有匹配标记时，最多省去一次默认退避。
+func TestManagerRefreshRetryAfterRelease(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts []Option
+		want time.Duration
+	}{
+		{"default", nil, 50 * time.Millisecond},
+		{"configured", []Option{WithWait(80*time.Millisecond, 3)}, 160 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				store := &rotatingOwnerStore{}
+				target := Target{Key: "retry", Loader: func(context.Context, LoadParams) ([]Entry, error) {
+					return nil, errors.New("unexpected local load")
+				}}
+				m, err := NewManager(store, []Target{target}, tc.opts...)
+				if err != nil {
+					t.Fatal(err)
+				}
+				const key = "tc:retry"
+				lock := m.lockKey(key)
+				marker := m.refreshResultKey(key, nil, refreshOptions{requested: true})
+				reads := 0
+				store.read = func(_ context.Context, k string) (any, error) {
+					switch k {
+					case lock:
+						reads++
+						return nil, ErrCacheMiss
+					case marker:
+						if reads == 3 {
+							return "0", nil
+						}
+						return "stale", nil
+					}
+					return nil, errors.New("unexpected read")
+				}
+				start := time.Now()
+				if err := m.RefreshByKey(t.Context(), key); err != nil {
+					t.Fatal(err)
+				}
+				if elapsed := time.Since(start); reads != 3 || elapsed != tc.want {
+					t.Fatalf("polls=%d elapsed=%v, want 3 polls in %v", reads, elapsed, tc.want)
+				}
+			})
+		})
+	}
+}
+
+// TestManagerRefreshCompletedOwner 验证已发布结果的持锁者可直接被同范围请求识别。
+func TestManagerRefreshCompletedOwner(t *testing.T) {
+	ctx := t.Context()
+	client := collectionTestClient(t, "memory")
+	hook := &prefixIndexIOHook{}
+	client.AddHook(hook)
+	target := Target{Key: "busy", Loader: func(context.Context, LoadParams) ([]Entry, error) {
+		return nil, errors.New("unexpected local load")
+	}}
+	m, err := NewManager(NewRedisStore(client), []Target{target}, WithWait(80*time.Millisecond, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const key = "tc:busy"
+	lock := m.lockKey(key)
+	result := m.refreshResultKey(key, nil, refreshOptions{requested: true})
+	scheduled := m.refreshResultKey(key, nil, refreshOptions{})
+	if err := acquireRefreshLockScript.Load(ctx, client).Err(); err != nil {
+		t.Fatal(err)
+	}
+	// 其它来源已完成、本次来源仍是旧 owner，都不得提前返回成功。
+	if err := client.MSet(ctx, lock, "current", scheduled, "current", result, "old").Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.RefreshByKey(ctx, key); !errors.Is(err, ErrWaitRebuildTimeout) {
+		t.Fatalf("stale completion: %v", err)
+	}
+	// 探测到类型错误应回到常规等待路径，不能视作成功或等待超时。
+	if err := client.Del(ctx, result).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.LPush(ctx, result, "current").Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.RefreshByKey(ctx, key); err == nil || !strings.Contains(err.Error(), "WRONGTYPE") {
+		t.Fatalf("invalid completion: %v", err)
+	}
+	if err := client.Set(ctx, result, "current", time.Minute).Err(); err != nil {
+		t.Fatal(err)
+	}
+	hook.record.Store(true)
+	err = m.RefreshByKey(ctx, key)
+	hook.record.Store(false)
+	if err != nil || hook.calls.Load() != 1 {
+		t.Fatalf("published owner: calls=%d err=%v", hook.calls.Load(), err)
+	}
+	for _, k := range []string{lock, result, scheduled} {
+		if v, err := client.Get(ctx, k).Result(); err != nil || v != "current" {
+			t.Fatalf("contender changed %s: %q %v", k, v, err)
+		}
+	}
+}
+
+// TestManagerActiveRefreshRoundTrips 验证固定键主动刷新只在取得锁时撤销本范围的完成标记。
+func TestManagerActiveRefreshRoundTrips(t *testing.T) {
+	client := collectionTestClient(t, "memory")
+	hook := &prefixIndexIOHook{}
+	client.AddHook(hook)
+	ctx := t.Context()
+	const key = "tc:active"
+	var resultKey string
+	target := Target{Key: "active", Type: TypeString, TTL: time.Minute, Loader: func(ctx context.Context, p LoadParams) ([]Entry, error) {
+		if hook.record.Swap(false) {
+			if n := hook.calls.Load(); n != 1 {
+				return nil, errors.Errorf("before loader: %d Redis calls, want 1", n)
+			}
+			if n, err := client.Exists(ctx, resultKey).Result(); err != nil || n != 0 {
+				return nil, errors.Errorf("old completion still visible: %d, %v", n, err)
+			}
+		}
+		return []Entry{{Key: p.Key, Value: "value"}}, nil
+	}}
+	m, err := NewManager(NewRedisStore(client), []Target{target})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resultKey = m.refreshResultKey(key, nil, refreshOptions{requested: true})
+	// 先装载脚本并留下旧代际，另一个范围的完成标记不得被清理。
+	if err := m.RefreshByKey(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	scheduled := m.refreshResultKey(key, nil, refreshOptions{})
+	if err := client.Set(ctx, scheduled, "scheduled", time.Minute).Err(); err != nil {
+		t.Fatal(err)
+	}
+	hook.record.Store(true)
+	if err := m.RefreshByKey(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := client.Get(ctx, scheduled).Result(); err != nil || v != "scheduled" {
+		t.Fatalf("scheduled marker = %q, %v", v, err)
+	}
+}
+
+// TestManagerRefreshLeasePrecision 用固定耗时覆盖 PX 截断和 Redis 毫秒计时边界。
+func TestManagerRefreshLeasePrecision(t *testing.T) {
+	m := &Manager{store: &RedisStore{}, lockTTL: 30*time.Millisecond + 900*time.Microsecond}
+	for _, tc := range []struct {
+		elapsed time.Duration
+		skip    bool
+	}{
+		{29*time.Millisecond - time.Nanosecond, true},
+		{29 * time.Millisecond, false},
+		{30 * time.Millisecond, false},
+		{30*time.Millisecond + 500*time.Microsecond, false},
+	} {
+		if got := m.canSkipResultClear("marker", tc.elapsed); got != tc.skip {
+			t.Errorf("elapsed=%s skip=%v, want %v", tc.elapsed, got, tc.skip)
+		}
+	}
+}
+
+// expiredGrantHook 模拟抢锁成功后，回包到达调用者前租约已过期的窗口。
+type expiredGrantHook struct {
+	prefixIndexIOHook
+	expire func()
+}
+
+// ProcessHook 只延迟成功的抢锁响应，后续 owner 检查正常执行。
+func (h *expiredGrantHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		err := next(ctx, cmd)
+		if err == nil && cmd.Name() == "evalsha" && cmd.Args()[1] == acquireRefreshLockScript.Hash() {
+			h.expire()
+		}
+		return err
+	}
+}
+
+// TestManagerExpiredGrantSkipsLoader 验证迟到的抢锁回包不能触发已失去所有权的回源。
+func TestManagerExpiredGrantSkipsLoader(t *testing.T) {
+	srv := runStandaloneRedis(t)
+	c := redis.NewClient(&redis.Options{Addr: srv.Addr()})
+	defer c.Close()
+	if err := acquireRefreshLockScript.Load(t.Context(), c).Err(); err != nil {
+		t.Fatal(err)
+	}
+	c.AddHook(&expiredGrantHook{expire: func() {
+		srv.FastForward(2 * minLockTTL)
+		time.Sleep(minLockTTL)
+	}})
+	var loads atomic.Int32
+	target := Target{Key: "late", Type: TypeString, Loader: func(context.Context, LoadParams) ([]Entry, error) {
+		loads.Add(1)
+		return nil, nil
+	}}
+	m, err := NewManager(NewRedisStore(c), []Target{target}, WithLockTTL(minLockTTL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = m.RefreshByKey(t.Context(), "tc:late")
+	if !errors.Is(err, ErrRefreshLockLost) || loads.Load() != 0 {
+		t.Fatalf("loads=%d err=%v, want lock loss before loading", loads.Load(), err)
+	}
+}
+
+// TestManagerRefreshWaitOwnerRotation 验证热点连续换锁时仍可观察到同一 owner 的完成窗口。
+func TestManagerRefreshWaitOwnerRotation(t *testing.T) {
+	for _, nextHold := range []int64{12, 30} {
+		t.Run(strconv.FormatInt(nextHold, 10)+"ms", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const key = "tc:rotating"
+				store := &rotatingOwnerStore{}
+				var loads atomic.Int32
+				target := Target{Key: "rotating", Loader: func(context.Context, LoadParams) ([]Entry, error) {
+					loads.Add(1)
+					return nil, nil
+				}}
+				m, err := NewManager(store, []Target{target})
+				if err != nil {
+					t.Fatal(err)
+				}
+				lock := m.lockKey(key)
+				result := m.refreshResultKey(key, nil, refreshOptions{requested: true})
+				start := time.Now()
+				store.read = func(_ context.Context, k string) (any, error) {
+					// 每 50ms 新实例开始一次刷新。首次耗时 30ms，后续分别模拟快慢两种持锁时间。
+					// 只在 50ms 的整数倍轮询会一直看到新锁，错过每一次完成。
+					ms := time.Since(start).Milliseconds()
+					owner := strconv.FormatInt(ms/50, 10)
+					held := ms < 30 || ms%50 < nextHold
+					if (k == lock && held) || (k == result && !held) {
+						return owner, nil
+					}
+					return nil, ErrCacheMiss
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+				defer cancel()
+				if err := m.RefreshByKey(ctx, key); err != nil {
+					t.Fatal(err)
+				}
+				if elapsed := time.Since(start); elapsed < time.Duration(50+nextHold)*time.Millisecond || elapsed >= 100*time.Millisecond || loads.Load() != 0 {
+					t.Fatalf("elapsed=%s loads=%d, want second owner completion without reloading", elapsed, loads.Load())
+				}
+			})
+		})
+	}
+}
+
+// TestManagerRefreshJoinWindow 用虚拟时钟让同一组的等待者在远端放锁前一毫秒加入。
+func TestManagerRefreshJoinWindow(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		opts        []Option
+		lockReads   int
+		resultReads int
+	}{
+		{"default", nil, 3, 2},
+		// 显式等待不补查，晚到请求只能再竞争一轮。
+		{"configured", []Option{WithWait(5*time.Millisecond, 3)}, 3, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				store := &batchObservedStore{}
+				const key = "tc:join"
+				target := Target{Key: "join", Type: TypeString, Loader: func(context.Context, LoadParams) ([]Entry, error) {
+					return nil, errors.New("unexpected local load")
+				}}
+				m, err := NewManager(store, []Target{target}, tc.opts...)
+				if err != nil {
+					t.Fatal(err)
+				}
+				lock := m.lockKey(key)
+				marker := m.refreshResultKey(key, nil, refreshOptions{requested: true})
+				var locks, results atomic.Int32
+				start := time.Now()
+				store.read = func(_ context.Context, k string) (any, error) {
+					held := time.Since(start) < 2*time.Millisecond
+					switch k {
+					case lock:
+						locks.Add(1)
+						if held {
+							return "other-owner", nil
+						}
+					case marker:
+						results.Add(1)
+						if !held {
+							return "other-owner", nil
+						}
+					default:
+						return nil, errors.Errorf("unexpected read %s", k)
+					}
+					return nil, ErrCacheMiss
+				}
+				// 一批同时到达的请求最多触发一次额外锁读取，完成标记仍只在常规轮询读取。
+				callers := 33
+				if len(tc.opts) > 0 {
+					callers = 2
+				}
+				done := make(chan error, callers)
+				refresh := func() { done <- m.RefreshByKey(t.Context(), key) }
+				go refresh()
+				time.Sleep(time.Millisecond)
+				for i := 1; i < callers; i++ {
+					go refresh()
+				}
+				for range callers {
+					if err := <-done; err != nil {
+						t.Fatal(err)
+					}
+				}
+				if locks.Load() != int32(tc.lockReads) || results.Load() != int32(tc.resultReads) || time.Since(start) != 5*time.Millisecond {
+					t.Fatalf("lock reads=%d marker reads=%d elapsed=%v", locks.Load(), results.Load(), time.Since(start))
+				}
+				m.remoteWaiters.Range(func(key, value any) bool { t.Errorf("leaked notification for %v", key); return false })
+			})
+		})
+	}
+}
+
+// TestManagerRefreshWaitBudget 验证没有完成标记时，连续换锁、同一慢请求和显式等待都按原预算结束。
+func TestManagerRefreshWaitBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		rotate bool
+		opts   []Option
+		polls  int
+		wait   time.Duration
+	}{
+		{"stable", false, nil, 125, 30100 * time.Millisecond},
+		{"rotating", true, nil, 367, 30100 * time.Millisecond},
+		{"configured", true, []Option{WithWait(50*time.Millisecond, 2)}, 2, 50 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				store := &batchObservedStore{}
+				m, err := NewManager(store, nil, tc.opts...)
+				if err != nil {
+					t.Fatal(err)
+				}
+				params := LoadParams{Target: Target{Index: "budget"}, Key: "tc:budget"}
+				lock := m.lockKey(params.Key)
+				polls := 0
+				store.read = func(_ context.Context, k string) (any, error) {
+					if k != lock {
+						return nil, ErrCacheMiss
+					}
+					polls++
+					if tc.rotate {
+						return strconv.Itoa(polls), nil
+					}
+					return "stable", nil
+				}
+				// 独立期限兜住错误实现的无限重试，正常应先耗尽轮询预算。
+				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+				defer cancel()
+				start := time.Now()
+				_, err = m.waitRebuilt(ctx, &params, m.rebuildResultKey(params.Key), &refreshOptions{}, "stable", start)
+				if elapsed := time.Since(start); !errors.Is(err, ErrWaitRebuildTimeout) || polls != tc.polls || elapsed != tc.wait {
+					t.Fatalf("polls=%d elapsed=%s err=%v, want %d polls in %s and wait timeout", polls, elapsed, err, tc.polls, tc.wait)
+				}
+			})
+		})
+	}
+}
+
+// TestManagerRefreshWaitSchedule 验证每段退避只增加两次短复查，且不改变原总等待窗口。
+func TestManagerRefreshWaitSchedule(t *testing.T) {
+	m := &Manager{}
+	for attempt, second := range []time.Duration{20 * time.Millisecond, 100 * time.Millisecond / 3, 200 * time.Millisecond / 3, 250 * time.Millisecond / 3} {
+		delay := m.waitDelay(Target{}, attempt)
+		steps := appendRefreshWaitSteps(nil, delay, true)
+		if len(steps) != 3 || steps[0] != 5*time.Millisecond || steps[0]+steps[1] != second || steps[2] != delay-second {
+			t.Fatalf("attempt %d: unexpected steps %v", attempt, steps)
+		}
+		if plain := appendRefreshWaitSteps(nil, delay, false); len(plain) != 1 || plain[0] != delay {
+			t.Fatalf("unexpected unsplit delay %v", plain)
+		}
+	}
+}
+
+// TestManagerRefreshWaitPipeline 验证锁 miss 时仍能识别结果读取失败，正常轮询只需要一次管道往返。
+func TestManagerRefreshWaitPipeline(t *testing.T) {
+	client := collectionTestClient(t, "memory")
+	hook := &prefixIndexIOHook{}
+	client.AddHook(hook)
+	m, err := NewManager(NewRedisStore(client), nil, WithWait(time.Millisecond, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	params := LoadParams{Target: Target{Index: "wait"}, Key: "tc:wait"}
+	resultKey := m.rebuildResultKey(params.Key)
+	if err := client.Set(ctx, resultKey, "other", time.Minute).Err(); err != nil {
+		t.Fatal(err)
+	}
+	hook.record.Store(true)
+	at, err := m.waitRebuilt(ctx, &params, resultKey, &refreshOptions{}, "other", time.Now())
+	hook.record.Store(false)
+	if err != nil || at.IsZero() || hook.calls.Load() != 1 {
+		t.Fatalf("ready=%t error=%v round trips=%d", !at.IsZero(), err, hook.calls.Load())
+	}
+	if err := client.Del(ctx, resultKey).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.HSet(ctx, resultKey, "field", "wrong type").Err(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.waitRebuilt(ctx, &params, resultKey, &refreshOptions{}, "other", time.Now()); err == nil || !strings.Contains(err.Error(), "WRONGTYPE") {
+		t.Fatalf("result type error masked by lock miss: %v", err)
+	}
+}
+
 // TestManagerWaitRebuiltRejectsStaleMarker 验证锁释放后不会接受其它 owner 遗留的完成标记。
 func TestManagerWaitRebuiltRejectsStaleMarker(t *testing.T) {
 	ctx := context.Background()
@@ -1843,11 +2760,12 @@ func TestManagerWaitRebuiltRejectsStaleMarker(t *testing.T) {
 	if err := client.Del(ctx, manager.lockKey(key)).Err(); err != nil {
 		t.Fatal(err)
 	}
-	outcome, err := manager.waitRebuilt(ctx, Target{Index: "stale"}, key, key, resultKey, observedOwner)
+	params := LoadParams{Target: Target{Index: "stale"}, Key: key}
+	outcome, err := manager.waitRebuilt(ctx, &params, resultKey, &refreshOptions{}, observedOwner, time.Now())
 	if err != nil {
 		t.Fatalf("waitRebuilt() error = %v", err)
 	}
-	if outcome != waitRebuildRetry {
+	if !outcome.IsZero() {
 		t.Fatalf("waitRebuilt() outcome = %v, want retry", outcome)
 	}
 }
@@ -1864,22 +2782,22 @@ func TestManagerWaitRebuiltOwnerTransitions(t *testing.T) {
 		lockErr   error
 		resultErr error
 		isolated  bool // isolated 表示本次覆盖配置禁止共享完成标记。
-		want      waitRebuildOutcome
+		ready     bool // ready 要求等待结果携带匹配 owner 的观察时间。
 		wantErr   error
 	}{
-		{name: "held current owner", observed: "old", owners: []any{"current"}, result: "current", want: waitRebuildReady},
+		{name: "held current owner", observed: "old", owners: []any{"current"}, result: "current", ready: true},
 		{name: "held stale result", observed: "old", owners: []any{"current"}, result: "old", wantErr: ErrWaitRebuildTimeout},
-		{name: "held empty owner", observed: "old", owners: []any{""}, result: "", want: waitRebuildReady},
-		{name: "released observed owner", observed: "current", owners: []any{nil}, result: "current", want: waitRebuildReady},
-		{name: "released unknown owner", owners: []any{nil}, result: "", want: waitRebuildRetry},
-		{name: "released stale result", observed: "current", owners: []any{nil}, result: "old", want: waitRebuildRetry},
-		{name: "released missing result", observed: "current", owners: []any{nil}, want: waitRebuildRetry},
-		{name: "owner changes before release", observed: "old", owners: []any{"current", nil}, result: "old", want: waitRebuildRetry},
+		{name: "held empty owner", observed: "old", owners: []any{""}, result: "", ready: true},
+		{name: "released observed owner", observed: "current", owners: []any{nil}, result: "current", ready: true},
+		{name: "released unknown owner", owners: []any{nil}, result: "", ready: false},
+		{name: "released stale result", observed: "current", owners: []any{nil}, result: "old", ready: false},
+		{name: "released missing result", observed: "current", owners: []any{nil}, ready: false},
+		{name: "owner changes before release", observed: "old", owners: []any{"current", nil}, result: "old", ready: false},
 		{name: "lock error first", owners: []any{nil}, lockErr: lockFailure, resultErr: resultFailure, wantErr: lockFailure},
 		{name: "released result error", owners: []any{nil}, resultErr: resultFailure, wantErr: resultFailure},
 		{name: "held result error", owners: []any{"current"}, resultErr: resultFailure, wantErr: resultFailure},
 		{name: "isolated held", owners: []any{"current"}, isolated: true, wantErr: ErrWaitRebuildTimeout},
-		{name: "isolated released", owners: []any{nil}, isolated: true, want: waitRebuildRetry},
+		{name: "isolated released", owners: []any{nil}, isolated: true, ready: false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			const key = "tc:owner-transition"
@@ -1918,9 +2836,14 @@ func TestManagerWaitRebuiltOwnerTransitions(t *testing.T) {
 			if test.isolated {
 				resultKey = ""
 			}
-			outcome, err := manager.waitRebuilt(t.Context(), Target{Index: "owner-transition"}, key, key, resultKey, test.observed)
-			if outcome != test.want || !errors.Is(err, test.wantErr) {
-				t.Fatalf("waitRebuilt() = %v, %v; want %v, %v", outcome, err, test.want, test.wantErr)
+			initial := time.Now().Add(-time.Second)
+			params := LoadParams{Target: Target{Index: "owner-transition"}, Key: key}
+			observedAt, err := manager.waitRebuilt(t.Context(), &params, resultKey, &refreshOptions{}, test.observed, initial)
+			if ready := !observedAt.IsZero(); ready != test.ready || !errors.Is(err, test.wantErr) {
+				t.Fatalf("waitRebuilt() ready=%v, error=%v; want %v, %v", ready, err, test.ready, test.wantErr)
+			}
+			if test.ready && (observedAt.After(initial) != (test.owners[0] != nil)) {
+				t.Fatalf("unexpected observation time %v for owners %v", observedAt, test.owners)
 			}
 			wantReads := polls * 2
 			if test.isolated || test.lockErr != nil {
@@ -1944,9 +2867,12 @@ func TestManagerWaitRebuiltOwnerTransitions(t *testing.T) {
 
 // TestManagerFastOwnerCompletionDoesNotReload 验证竞争方原子观察owner后可接受其已完成结果。
 func TestManagerFastOwnerCompletionDoesNotReload(t *testing.T) {
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 	server := runStandaloneRedis(t)
-	redisStore := NewRedisStore(redis.NewClient(&redis.Options{Addr: server.Addr()}))
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	redisStore := NewRedisStore(client)
 	observed := make(chan struct{})
 	resume := make(chan struct{})
 	waiterStore := &fastOwnerBarrierStore{RedisStore: redisStore, observed: observed, resume: resume}
@@ -1960,7 +2886,9 @@ func TestManagerFastOwnerCompletionDoesNotReload(t *testing.T) {
 		Loader: func(ctx context.Context, params LoadParams) ([]Entry, error) {
 			if calls.Add(1) == 1 {
 				close(loaderStarted)
-				<-loaderRelease
+				if err := waitForRefreshSignal(ctx, loaderRelease); err != nil {
+					return nil, err
+				}
 			}
 			return []Entry{{Key: params.Key, Value: "ok"}}, nil
 		},
@@ -1975,10 +2903,14 @@ func TestManagerFastOwnerCompletionDoesNotReload(t *testing.T) {
 	}
 	leaderDone := make(chan error, 1)
 	go func() { leaderDone <- leader.RefreshByKey(ctx, defaultPhysicalKey("fast-owner")) }()
-	<-loaderStarted
+	if err := waitForRefreshSignal(ctx, loaderStarted); err != nil {
+		t.Fatalf("leader Loader did not start: %v", err)
+	}
 	waiterDone := make(chan error, 1)
 	go func() { waiterDone <- waiter.RefreshByKey(ctx, defaultPhysicalKey("fast-owner")) }()
-	<-observed
+	if err := waitForRefreshSignal(ctx, observed); err != nil {
+		t.Fatalf("waiter did not observe the leader: %v", err)
+	}
 	close(loaderRelease)
 	if err := <-leaderDone; err != nil {
 		t.Fatalf("leader RefreshByKey() error = %v", err)
@@ -2018,28 +2950,12 @@ func TestManagerLookupMetricRecordsFinalStateOnce(t *testing.T) {
 
 // blockingPrefixReplaceStore 在全量快照提交阶段提供确定性阻塞点。
 type blockingPrefixReplaceStore struct {
-	*RedisStore
+	*lockContentionStore
 	replaceStarted chan struct{}
 	replaceRelease chan struct{}
 }
 
-// prefixAttemptStore 记录同一前缀leadership锁的第二次竞争。
-type prefixAttemptStore struct {
-	*RedisStore
-	lockKey string
-	calls   atomic.Int64
-	second  chan struct{}
-}
-
-// AcquireRefreshLock 在原子抢锁路径保留相同的第二次请求屏障。
-func (s *prefixAttemptStore) AcquireRefreshLock(ctx context.Context, key string, value string, ttl time.Duration) (bool, string, error) {
-	if key == s.lockKey && s.calls.Add(1) == 2 {
-		close(s.second)
-	}
-	return s.RedisStore.AcquireRefreshLock(ctx, key, value, ttl)
-}
-
-// blockingMutationStore 在单key业务写入时阻塞，验证full起始代际锁序。
+// blockingMutationStore 在单 key 业务写入时阻塞，验证全量刷新起始代际的锁序。
 type blockingMutationStore struct {
 	*RedisStore
 	key           string        // key 限定业务提交，代际和完成标记写入不得触发屏障。
@@ -2080,7 +2996,9 @@ func (s *blockingMutationStore) AcquireRefreshLock(ctx context.Context, key stri
 // ReplacePrefix 阻塞安全替换，便于验证短提交锁。
 func (s *blockingPrefixReplaceStore) ReplacePrefix(ctx context.Context, mutation PrefixReplaceMutation) (int64, error) {
 	close(s.replaceStarted)
-	<-s.replaceRelease
+	if err := waitForRefreshSignal(ctx, s.replaceRelease); err != nil {
+		return 0, err
+	}
 	return s.RedisStore.ReplacePrefix(ctx, mutation)
 }
 
@@ -2152,12 +3070,14 @@ type fastOwnerBarrierStore struct {
 	*RedisStore
 	observed chan struct{}
 	resume   chan struct{}
+	blocked  atomic.Bool // blocked 只让首次竞争失败进入屏障，重试时跳过已关闭的观察通道。
 }
 
 // AcquireRefreshLock 原子观察当前owner，并在首次竞争失败后提供测试屏障。
 func (s *fastOwnerBarrierStore) AcquireRefreshLock(ctx context.Context, key string, value string, ttl time.Duration) (bool, string, error) {
 	locked, owner, err := s.RedisStore.AcquireRefreshLock(ctx, key, value, ttl)
-	if err == nil && !locked {
+	// 只关注读取顺序的场景不设置观察通道，锁竞争保持原行为。
+	if err == nil && !locked && s.observed != nil && s.blocked.CompareAndSwap(false, true) {
 		close(s.observed)
 		select {
 		case <-ctx.Done():

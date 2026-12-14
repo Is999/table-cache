@@ -3,6 +3,7 @@ package tablecache
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"testing"
 
@@ -66,6 +67,62 @@ func TestManagerLookupMissPreservesLoaderKeyParts(t *testing.T) {
 				}
 			} else if result.State != LookupStateHit || value != "loaded" {
 				t.Fatalf("refreshed result = %+v, value %q", result, value)
+			}
+		})
+	}
+}
+
+// TestManagerPrefixLookupOrder 验证前缀查找与展示顺序相互独立，缺口不能匹配相邻目标。
+func TestManagerPrefixLookupOrder(t *testing.T) {
+	targets := []Target{
+		{Index: "z", Key: "z:", Type: TypeString},
+		{Index: "aa", Key: "aa:", Type: TypeString},
+		{Index: "a", Key: "a:", Type: TypeString},
+	}
+	manager, err := NewManager(&batchReadStore{}, targets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	items := manager.Items()
+	for i, target := range targets {
+		if items[i].Key != defaultPhysicalKey(target.Key) {
+			t.Fatalf("Items()[%d] = %+v", i, items[i])
+		}
+		for _, key := range []string{items[i].Key, items[i].Key + "42:1"} {
+			got, err := manager.resolvePhysical(key, nil)
+			if err != nil || got.Index != target.Index {
+				t.Errorf("resolvePhysical(%q) = %q, %v", key, got.Index, err)
+			}
+		}
+	}
+	for _, key := range []string{"tc:0", "tc:a", "tc:ab:1", "tc:zz:1"} {
+		if _, err := manager.GetState(t.Context(), key, nil); !errors.Is(err, ErrTargetNotFound) {
+			t.Errorf("GetState(%q) error = %v", key, err)
+		}
+	}
+}
+
+// BenchmarkManagerPrefixLookup 用等长前缀的末项命中衡量目标数量对公开查询的影响。
+func BenchmarkManagerPrefixLookup(b *testing.B) {
+	for _, count := range []int{1, 100, 1000} {
+		b.Run(fmt.Sprintf("targets=%d", count), func(b *testing.B) {
+			targets := make([]Target, count)
+			for i := range targets {
+				name := fmt.Sprintf("users%04d", i)
+				targets[i] = Target{Index: name, Key: name + ":", Type: TypeString}
+			}
+			manager, err := NewManager(&batchReadStore{}, targets)
+			if err != nil {
+				b.Fatal(err)
+			}
+			key := defaultPhysicalKey(targets[count-1].Key) + "42"
+			var value string
+			b.ReportAllocs()
+			for b.Loop() {
+				result, err := manager.GetState(b.Context(), key, &value)
+				if err != nil || result.State != LookupStateHit || value != "cached" {
+					b.Fatalf("GetState() = %+v, %v, value %q", result, err, value)
+				}
 			}
 		})
 	}

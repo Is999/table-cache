@@ -1,12 +1,70 @@
 # 性能基准
 
-本文件记录前两轮实现的历史对照，以及第五轮的锁参数分配对照。第三轮全仓审查及后续修复见 [逐文件语义审查](REVIEW.md)；第三、四轮未重新进行性能对照，历史数字不用于声明其吞吐变化或索引失信处理的成本。第四轮合并了集合响应转换和索引遍历的重复代码；索引遍历结束增加一次 manifest GET，用于识别并发剪枝撤销的完整性证据。
+本文件记录当前实现与历史版本的分轮对照。变更范围与一致性检查见 [逐文件语义审查](REVIEW.md)。每轮数字只适用于当时的代码、输入和运行环境。
 
 ## 运行方式
 
 完整命令和 Redis 环境变量见 [README 的性能基准](README.md#性能基准)。比较版本时，将相同基准及其测试辅助文件放入两个独立源码目录，分别用 `go test -c` 编译测试二进制，再串行执行。不要在计时期间运行构建、race 检查或其它压测。
 
 批量调用的 `ns/op`、`B/op` 和 `allocs/op` 按整批计算。真实 Redis 命中基准额外报告 `items/s`，表示每秒完成的读取条目数。除另有说明外，每个子基准运行五次，下表记录中位数；结果用于比较指定输入下的实现成本，不是部署容量承诺。
+
+## 目标注册成本
+
+`BenchmarkNewManager` 通过公开构造函数注册 10 或 1,000 个目标。输入按编号降序，混合场景的固定 key 和前缀各占一半。仅计校验、注册和索引构造，排除输入准备、Redis 和 Loader。对照使用下一节第十六轮实现和相同的基准代码。Apple M1 Pro，Go 1.26.8，darwin/arm64，`-cpu=10 -benchtime=180ms -count=5`，两个版本顺序执行，取每列中位数。
+
+| 每次注册 1,000 个目标 | 原耗时 | 当前耗时 | 原分配量 | 当前分配量 |
+| --- | ---: | ---: | ---: | ---: |
+| 固定 key | 3.197 ms | 0.154 ms | 763,347 B | 273,201 B |
+| 混合 | 3.138 ms | 0.258 ms | 763,344 B | 496,922 B |
+| 前缀 | 4.416 ms | 0.332 ms | 763,346 B | 724,654 B |
+
+原实现每注册一项都会遍历已有目标。现在固定 key 通过索引查重，只在 key 的冒号位置检查已声明的前缀。前缀查询仍使用按字典序排列的独立切片。包含许多分段的超长 key 未在本组测试中测量。复用 Manager 的应用主要在初始化时受益，这组数字不能推算请求吞吐量。
+
+## 第十六轮
+
+基线为 `5eda6a8`，对照为本轮实现。使用 Apple M1 Pro、Go 1.26.8、darwin/arm64 和 `-cpu=10`。两个独立目录使用同一套基准，基线仅保留原私有参数构造函数的调用签名。分别执行 `go test -mod=readonly -c`，再串行运行测试程序。
+
+### 进程内成本
+
+用 README 中的基准名选择以下 6 组测试，`-test.run '^$' -test.benchmem -test.benchtime=300ms -test.count=5`。箭头两侧分别为基线与候选的五轮中位数。批量读穿的每次操作是一整批。前缀查询测量等长前缀的末项命中，不含注册时间。Hash 校验使用已归一化的字段及 `map[string]string`。保留项合并使用有序条目，`extra` 额外保留一个标记。
+
+| 场景 | ns/op | B/op | allocs/op |
+| --- | ---: | ---: | ---: |
+| `NormalizePartialHashEntry/fields=1` | 93.59 → 19.21 | 17 → 1 | 2 → 1 |
+| `NormalizePartialHashEntry/fields=32` | 1704 → 341.7 | 2345 → 1 | 36 → 1 |
+| `NormalizePartialHashEntry/fields=1000` | 54018 → 10325 | 70609 → 1 | 1006 → 1 |
+| `ManagerPrefixLookup/targets=1` | 144.9 → 147.2 | 0 → 0 | 0 → 0 |
+| `ManagerPrefixLookup/targets=100` | 477.2 → 161.7 | 0 → 0 | 0 → 0 |
+| `ManagerPrefixLookup/targets=1000` | 3889 → 165.4 | 0 → 0 | 0 → 0 |
+| `ManagerLoadThroughBatchHit/items=100/concurrency=1` | 24957 → 20625 | 6400 → 6288 | 5 → 2 |
+| `ManagerLoadThroughBatchHit/items=100/concurrency=32` | 26927 → 27047 | 12104 → 7082 | 67 → 35 |
+| `ManagerLoadThroughBatchHit/items=100/concurrency=256` | 45552 → 38778 | 24616 → 8476 | 203 → 93 |
+| `ManagerLoadThroughBatchHit/items=1000/concurrency=1` | 221716 → 206797 | 57600 → 57488 | 5 → 2 |
+| `ManagerLoadThroughBatchHit/items=1000/concurrency=32` | 118899 → 120827 | 63305 → 58288 | 67 → 35 |
+| `ManagerLoadThroughBatchHit/items=1000/concurrency=256` | 162075 → 157718 | 104521 → 63370 | 515 → 247 |
+| `RedisGuardedHashArgs/overwrite=false/5000` | 809522 → 739306 | 483970 → 325840 | 5024 → 5007 |
+| `RedisGuardedHashArgs/overwrite=true/5000` | 820344 → 750684 | 484410 → 326174 | 5028 → 5011 |
+| `PrefixReplaceKeepKeys/rows=1000/same` | 91842 → 13115 | 65536 → 16384 | 2 → 1 |
+| `PrefixReplaceKeepKeys/rows=1000/extra` | 91386 → 16703 | 65536 → 16384 | 2 → 1 |
+| `PrefixReplaceKeepKeys/rows=10000/same` | 1145741 → 136170 | 655366 → 163840 | 2 → 1 |
+| `PrefixReplaceKeepKeys/rows=10000/extra` | 1172114 → 172691 | 655366 → 163841 | 2 → 1 |
+| `RedisGuardedDeleteArgs/512` | 6800 → 5071 | 19088 → 9600 | 5 → 3 |
+| `RedisGuardedDeleteArgs/10000` | 138984 → 98484 | 327824 → 163970 | 5 → 3 |
+
+单前缀查找增加 2.3 ns。100 项与 1000 项的 32 并发命中耗时分别上升约 0.4% 和 1.6%，两者的分配次数均从 67 次降到 35 次。多前缀查找、字段集合校验及保留项合并的收益随样本规模变化。参数构造的结果不包括网络和 Redis 写入。
+
+### 真实 Redis 批量命中
+
+本地 Redis 8.2.2 单机和 Redis 8.2.7 Cluster。每批 1000 项，32 并发，固定单 key 和独立接收对象，Cluster 固定槽。`BenchmarkManagerRedisBatchHit` 每次独立启动测试程序，以 `-test.benchtime=1s -test.count=1` 测量。两版本按 AB、BA、AB、BA、AB 顺序运行，A 为基线。单位为条/秒，括号中为五次观测的最小值和最大值。
+
+| 拓扑 | 空值占位 | 基线中位数 | 候选中位数 | 中位数变化 |
+| --- | --- | ---: | ---: | ---: |
+| 单机 | 关闭 | 29500（25133–33145） | 31731（25902–32588） | 7.6% |
+| 单机 | 开启 | 31123（29465–33677） | 31999（26740–32463） | 2.8% |
+| Cluster | 关闭 | 20897（17604–23067） | 21394（18525–23163） | 2.4% |
+| Cluster | 开启 | 20789（17772–23952） | 22272（19244–23376） | 7.1% |
+
+各组前后观测区间均重叠，早期短轮次测量还出现过相反方向。这里保留最终候选的观测值，不能据此保证吞吐稳定提升。未测跨槽流量、持续 miss、Loader 数据源峰值或长时驻留。普通前缀需要 SCAN 对账时，匹配模式由 6 增至 11，这项成本未计入命中基准。
 
 ## 2026-09-08 第一轮
 

@@ -142,6 +142,33 @@ func TestRedisIntegrationCleanupRemovesTargetShards(t *testing.T) {
 	}
 }
 
+// testSharedRefreshIntegration 在两种 Redis 拓扑上验证同一组共享刷新时序，沿用父测试的隔离前缀和清理。
+func testSharedRefreshIntegration(t *testing.T, client redis.UniversalClient, prefix string) {
+	t.Run("expired empty marker", func(t *testing.T) {
+		testExpiredLookup(t, client, prefix, time.Sleep, false, "")
+		testExpiredLookup(t, client, prefix+"local:", time.Sleep, true, "")
+	})
+	t.Run("expired positive value", func(t *testing.T) {
+		testExpiredLookup(t, client, prefix+"value:", time.Sleep, false, "positive")
+		testExpiredLookup(t, client, prefix+"local-value:", time.Sleep, true, "positive")
+	})
+	t.Run("empty generation after source change", func(t *testing.T) {
+		testEmptyGenerationAfterSourceChange(t, client, prefix)
+	})
+	t.Run("refresh after remote delete", func(t *testing.T) {
+		testRefreshAfterDeleteDuringRemoteWait(t, client, prefix)
+	})
+	t.Run("refresh after delete", func(t *testing.T) {
+		testRefreshAfterDelete(t, client, prefix)
+	})
+	t.Run("shared read after remote completion", func(t *testing.T) {
+		testRemoteReadWaiters(t, client, prefix)
+	})
+	t.Run("cancel during owner check", func(t *testing.T) {
+		testCancelDuringOwnerCheck(t, client, prefix, nil)
+	})
+}
+
 // TestRedisSingleIntegration 验证真实单机 Redis 环境下的关键缓存能力。
 func TestRedisSingleIntegration(t *testing.T) {
 	config, ok := loadSingleIntegrationConfig()
@@ -220,6 +247,9 @@ func TestRedisSingleIntegration(t *testing.T) {
 			t.Fatalf("%s exists = %d, want 0", managedPrefix+"1", exists)
 		}
 	})
+
+	// 前面的删除计数只应覆盖原用例写入的键。
+	testSharedRefreshIntegration(t, client, prefix)
 }
 
 // TestRedisClusterIntegration 验证真实 Redis Cluster 环境下的关键缓存能力。
@@ -472,6 +502,8 @@ func TestRedisClusterIntegration(t *testing.T) {
 			}
 		}
 	})
+
+	testSharedRefreshIntegration(t, client, prefix)
 }
 
 // loadSingleIntegrationConfig 仅在配置地址时启用真实单节点测试。

@@ -121,7 +121,7 @@ func adminErrorDetails(err error) (string, string) {
 		return AdminCodeRefreshUnavailable, "缓存刷新结果已失效"
 	case errors.Is(err, ErrCacheMiss):
 		return AdminCodeCacheMiss, "缓存未命中"
-	case errors.Is(err, ErrNotFound):
+	case onlyError(err, ErrNotFound, nil):
 		return AdminCodeDataNotFound, "数据不存在"
 	case errors.Is(err, ErrKeyPrefixRequired), errors.Is(err, ErrInvalidClusterHashTag), errors.Is(err, ErrEntryKeyOutOfScope), errors.Is(err, ErrInvalidKeyPrefix):
 		return AdminCodeInvalidKey, "缓存 key 不符合要求"

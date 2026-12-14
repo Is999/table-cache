@@ -44,24 +44,13 @@ func (s *RedisStore) DeleteHashFields(ctx context.Context, guards []LockGuard, k
 	if len(guards) == 0 {
 		return errors.Errorf("Hash字段删除缺少锁guard")
 	}
-	if err := rejectGuardKeyOverlap(guards, key, registryKey); err != nil {
+	keys := append(guardKeys(guards, 2), key, registryKey)
+	if err := s.validateGuardedKeys(keys, len(guards)); err != nil {
 		return errors.Tag(err)
 	}
-	keys := make([]string, 0, len(guards)+2)
-	args := make([]any, 0, len(guards)+len(fields)+1)
-	args = append(args, len(guards))
-	for _, guard := range guards {
-		keys = append(keys, guard.Key)
-		args = append(args, guard.Owner)
-	}
-	keys = append(keys, key, registryKey)
+	args := guardArgs(guards, len(fields))
 	for _, field := range fields {
 		args = append(args, field)
-	}
-	if s.knownDistributedClient() {
-		if err := validateSameRedisSlot(keys); err != nil {
-			return errors.Tag(err)
-		}
 	}
 	if _, err := deleteHashFieldsScript.Run(ctx, s.client, keys, args...).Int64(); err != nil {
 		return errors.Tag(normalizeLockGuardError(err))
@@ -101,22 +90,11 @@ func (s *RedisStore) ReplaceFieldsWithEmpty(ctx context.Context, guards []LockGu
 	if len(guards) == 0 {
 		return errors.Errorf("字段空值提交缺少锁guard")
 	}
-	if err := rejectGuardKeyOverlap(guards, key, registryKey); err != nil {
+	keys := append(guardKeys(guards, 2), key, registryKey)
+	if err := s.validateGuardedKeys(keys, len(guards)); err != nil {
 		return errors.Tag(err)
 	}
-	keys := make([]string, 0, len(guards)+2)
-	args := make([]any, 0, len(guards)+len(fields)+3)
-	args = append(args, len(guards))
-	for _, guard := range guards {
-		keys = append(keys, guard.Key)
-		args = append(args, guard.Owner)
-	}
-	keys = append(keys, key, registryKey)
-	if s.knownDistributedClient() {
-		if err := validateSameRedisSlot(keys); err != nil {
-			return errors.Tag(err)
-		}
-	}
+	args := guardArgs(guards, len(fields)+2)
 	args = append(args, fieldsID, ttlMilliseconds(ttl))
 	for _, field := range fields {
 		args = append(args, field)

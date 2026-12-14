@@ -97,6 +97,7 @@ func TestAdminErrorDetails(t *testing.T) {
 		{name: "invalidated", err: ErrRefreshInvalidated, code: AdminCodeRefreshUnavailable},
 		{name: "miss", err: ErrCacheMiss, code: AdminCodeCacheMiss},
 		{name: "not found", err: ErrNotFound, code: AdminCodeDataNotFound},
+		{name: "missing and failed", err: errors.Join(ErrNotFound, errors.New("source failed")), code: AdminCodeInternalError},
 		{name: "prefix required", err: ErrKeyPrefixRequired, code: AdminCodeInvalidKey},
 		{name: "cluster hash tag", err: ErrInvalidClusterHashTag, code: AdminCodeInvalidKey},
 		{name: "entry scope", err: ErrEntryKeyOutOfScope, code: AdminCodeInvalidKey},

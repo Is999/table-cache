@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -136,6 +137,56 @@ func TestManagerBatchSlowItemPreservesProgress(t *testing.T) {
 	}
 }
 
+// TestManagerPreCanceledRefreshBatch 验证取消发生在批次入口时不创建逐键刷新任务。
+func TestManagerPreCanceledRefreshBatch(t *testing.T) {
+	for _, mode := range []string{"keys", "all"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const size = 128
+				var loads atomic.Int32
+				metrics := &recordingMetrics{}
+				targets := make([]Target, size)
+				keys := make([]string, size)
+				for i := range targets {
+					key := "cancel-" + strconv.Itoa(i)
+					keys[i] = defaultKeyPrefix + key
+					targets[i] = Target{Key: key, Type: TypeString, RefreshAll: true,
+						Loader: func(context.Context, LoadParams) ([]Entry, error) {
+							loads.Add(1)
+							return nil, nil
+						},
+					}
+				}
+				m, err := NewManager(&batchReadStore{}, targets, WithRefreshConcurrency(1), WithMetrics(metrics))
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				cancel()
+				var rows []RefreshBatchResult
+				if mode == "all" {
+					rows = m.RefreshAllDetailed(ctx)
+				} else {
+					rows = m.RefreshByKeysDetailed(ctx, keys)
+				}
+				// 等所有已启动的异步回调停止运行，防止只在批次返回瞬间读计数而漏检。
+				synctest.Wait()
+				if len(rows) != size {
+					t.Fatalf("got %d results, want %d", len(rows), size)
+				}
+				for i, row := range rows {
+					if row.Key != keys[i] || !errors.Is(row.Error, context.Canceled) {
+						t.Fatalf("result[%d]=%+v, want %s canceled", i, row, keys[i])
+					}
+				}
+				if metrics.refresh.Load() != 0 || loads.Load() != 0 {
+					t.Fatalf("pre-canceled batch started %d refreshes and %d loads, want none", metrics.refresh.Load(), loads.Load())
+				}
+			})
+		})
+	}
+}
+
 // TestManagerRefreshBatchIgnoreCancelCompletesAll 验证调用方在首项回源时取消后，批量刷新仍执行所有 IgnoreCancel 目标。
 func TestManagerRefreshBatchIgnoreCancelCompletesAll(t *testing.T) {
 	for _, mode := range []string{"all", "keys"} {
@@ -235,6 +286,62 @@ func BenchmarkManagerLoadThroughBatchHit(b *testing.B) {
 					results := manager.LoadThroughBatchWithBatchOptions(b.Context(), items, options)
 					if len(results) != size || results[size-1].Error != nil || results[size-1].LookupResult.State != LookupStateHit {
 						b.Fatalf("unexpected final batch result: %+v", results)
+					}
+				}
+			})
+		}
+	}
+}
+
+// TestManagerRegistrationConflicts 验证同一批有多处错误时仍按注册顺序报告第一个冲突。
+func TestManagerRegistrationConflicts(t *testing.T) {
+	for _, test := range []struct {
+		name string   // name 标识冲突类型及先后顺序。
+		keys []string // keys 是未拼命名空间的逻辑 key。
+		want string   // want 包含首个冲突的完整物理 key。
+	}{
+		{"duplicate_fixed", []string{"a", "a "}, "目标key重复: tc:a"},
+		{"duplicate_prefix", []string{"a:", " a:"}, "目标key重复: tc:a:"},
+		{"parent_first", []string{"a:", "a:b:child", "x", "x"}, "重叠: tc:a: <-> tc:a:b:child"},
+		{"parent_last", []string{"a:z", "a:a:", "a:"}, "重叠: tc:a:z <-> tc:a:"},
+		{"nested_prefix", []string{"a::b:", "a::"}, "重叠: tc:a::b: <-> tc:a::"},
+		{"before_invalid", []string{"a:", "a:1", ""}, "重叠: tc:a: <-> tc:a:1"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			targets := make([]Target, len(test.keys))
+			for i, key := range test.keys {
+				targets[i] = Target{Index: strconv.Itoa(i), Key: key}
+			}
+			if _, err := NewManager(&batchReadStore{}, targets); err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("NewManager() error = %v, want %q", err, test.want)
+			}
+		})
+	}
+	// 同一项同时重复 Index 和 key 时，Index 错误优先。
+	_, err := NewManager(&batchReadStore{}, []Target{{Key: "dup"}, {Key: "dup"}})
+	if err == nil || !strings.Contains(err.Error(), "目标index重复: dup") {
+		t.Fatalf("duplicate index error = %v", err)
+	}
+}
+
+// BenchmarkNewManager 分别量化纯固定和固定、前缀混合注册的成本，不包含 Redis I/O。
+func BenchmarkNewManager(b *testing.B) {
+	for _, size := range []int{10, 1000} {
+		for _, kind := range []string{"fixed", "mixed", "prefix"} {
+			b.Run(fmt.Sprintf("%s/targets=%d", kind, size), func(b *testing.B) {
+				targets := make([]Target, size)
+				for i := range targets {
+					key := fmt.Sprintf("tenant:%04d", size-i)
+					if kind == "prefix" || (kind == "mixed" && i%2 == 0) {
+						key += ":"
+					}
+					targets[i] = Target{Index: strconv.Itoa(i), Key: key}
+				}
+				store := &batchReadStore{}
+				b.ReportAllocs()
+				for b.Loop() {
+					if _, err := NewManager(store, targets); err != nil {
+						b.Fatal(err)
 					}
 				}
 			})

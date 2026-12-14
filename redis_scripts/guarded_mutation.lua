@@ -1,5 +1,5 @@
 -- KEYS=[g个锁 key, 可选业务key, 仅覆盖集合时的临时key, 待删key...]，Go端校验Cluster同槽。
--- ARGV=[g, g个owner, has_write, 类型, TTL毫秒, overwrite, 值参数数, 值...]；无写入仍须传完整头部。
+-- ARGV=[g, g个owner, has_write, 类型, TTL毫秒, overwrite, 值参数数, 值..., 可选续期毫秒]。
 -- Hash值为[field,value...]，ZSet为[score,member...]；TTL=0表示持久化，g必须大于0。
 -- 成功返回待删列表的实际删除数，不含覆盖旧值；失锁或参数非法返回Redis error。
 
@@ -7,12 +7,6 @@ local guard_count = tonumber(ARGV[1]) or 0
 if guard_count <= 0 or #KEYS < guard_count then
 	return redis.error_reply("invalid lock guards")
 end
-for index = 1, guard_count do
-	if ARGV[1 + index] == "" or redis.call("get", KEYS[index]) ~= ARGV[1 + index] then
-		return redis.error_reply("tablecache lock lost")
-	end
-end
-
 local offset = guard_count + 2
 local has_write = tonumber(ARGV[offset]) or 0
 local kind = ARGV[offset + 1]
@@ -23,13 +17,34 @@ local values_start = offset + 5
 local target_index = guard_count + 1
 local temporary_index = target_index
 local delete_start = target_index
+local renew_ttl
+local renew_requested = has_write == 1 and #ARGV == values_start + value_count
+for index = 1, guard_count do
+	-- 随写入续租时，锁键异常等同于原独立复核失败；其它提交保留锁命令原始错误。
+	local owner = redis.pcall("get", KEYS[index])
+	if type(owner) == "table" and owner.err and not renew_requested then
+		return owner
+	end
+	if ARGV[1 + index] == "" or owner ~= ARGV[1 + index] then
+		return redis.error_reply("tablecache lock lost")
+	end
+end
 
 if has_write ~= 0 and has_write ~= 1 then
 	return redis.error_reply("invalid guarded write flag")
 end
 if has_write == 1 then
 	-- Lua 出错不会回滚已执行命令，全部参数必须在首个写删动作前校验。
-	if ttl == nil or ttl < 0 or value_count < 0 or #ARGV ~= values_start + value_count - 1 then
+	local last_value = values_start + value_count - 1
+	if renew_requested then
+		renew_ttl = tonumber(ARGV[last_value + 1])
+		if guard_count ~= 1 or renew_ttl == nil or renew_ttl < 1 or renew_ttl % 1 ~= 0 then
+			return redis.error_reply("invalid guarded lock renewal")
+		end
+	elseif #ARGV ~= last_value then
+		return redis.error_reply("invalid guarded write arguments")
+	end
+	if ttl == nil or ttl < 0 or value_count < 0 then
 		return redis.error_reply("invalid guarded write arguments")
 	end
 	if kind ~= "string" and kind ~= "hash" and kind ~= "list" and kind ~= "set" and kind ~= "zset" then
@@ -68,6 +83,11 @@ if has_write == 1 then
 	end
 elseif #ARGV ~= offset + 4 then
 	return redis.error_reply("invalid guarded delete arguments")
+end
+
+-- 锁仍属于本轮且全部参数合法，沿用原租约时长续期后直接提交。
+if renew_ttl ~= nil and redis.pcall("pexpire", KEYS[1], renew_ttl) ~= 1 then
+	return redis.error_reply("tablecache lock lost")
 end
 
 -- 每批写后立即应用 TTL，保证后续批失败时已写部分仍受本次过期策略约束。

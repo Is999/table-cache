@@ -56,8 +56,8 @@ type Config struct {
 
 // User 同时作为内存数据源记录和 JSON 缓存值，字段名保持一致。
 type User struct {
-	ID   int64  `json:"id"`
-	Name string `json:"name"`
+	ID   int64  `json:"id"`   // ID 用于查询内存数据源并生成用户缓存 key
+	Name string `json:"name"` // Name 随用户资料写入缓存并返回给业务调用方
 }
 
 // userModel 隔离示例 Loader 使用的数据源。
@@ -306,7 +306,7 @@ func NewServiceContext(config Config) (*ServiceContext, error) {
 
 // CacheLogic 展示业务层的缓存接入位置；这里只演示调用关系，不代替鉴权和审计。
 type CacheLogic struct {
-	svcCtx *ServiceContext
+	svcCtx *ServiceContext // svcCtx 引用各请求共享的用户缓存和管理列表
 }
 
 // NewCacheLogic 创建缓存逻辑对象。
@@ -343,12 +343,12 @@ func (l *CacheLogic) ReadUsersForAdmin(ctx context.Context, userIDs []int64) (ta
 
 // userIDRequest 在 HTTP 入口校验 ID 为正数后才调用缓存。
 type userIDRequest struct {
-	UserID int64 `json:"userId"`
+	UserID int64 `json:"userId"` // UserID 指定要手动刷新的用户，必须为正整数
 }
 
 // userIDsRequest 承载管理页批量操作的用户 ID，输入边界由 normalizeUserIDs 统一校验。
 type userIDsRequest struct {
-	UserIDs []int64 `json:"userIds"`
+	UserIDs []int64 `json:"userIds"` // UserIDs 接受 1 到 100 个正整数，按首次出现顺序去重
 }
 
 // initLogger 初始化示例统一日志实现。

@@ -1,5 +1,75 @@
 # 逐文件语义审查
 
+## 注册、读穿与前缀隔离
+
+以下按当前符号定位。后续各轮记录中的文件和行号均对应各自的历史版本。完整源码导航见 [README](README.md#源码阅读与维护)。
+
+| 维护入口 | 必须保留的行为 | 复现或回归 |
+| --- | --- | --- |
+| [注册与解析](manager.go) | 按注册顺序报告首个重复 Index、重复 key 或父子范围冲突。管理列表顺序与查询索引顺序独立。 | `TestManagerRegistrationConflicts`、`TestManagerPrefixLookupOrder`、[构造成本](BENCHMARKS.md#目标注册成本) |
+| [读穿](manager_lookup.go)、[刷新](manager_refresh.go) | 初读和最终回读计入命中或未命中，锁内复查不计数。一次成功调用只记录一次最终状态。 | `TestManagerLookupMetricRecordsFinalStateOnce`、`TestManagerLoadThroughClosesFastOwnerWindow` |
+| [删除与复用](manager_refresh.go) | 前缀提交时复用依据已消失，原调用仍回读，本地等待者重新核实。整键删除后残留的字段代际不得转发。 | `TestManagerReusedResultRejectsDeletedEvidence`、`TestManagerFieldGenerationAfterKeyDelete` |
+| [互斥与续期](manager_lock.go)、[代际](manager_epoch.go) | 候选锁与观察到的持有人分开传递。锁内核对显式删除和全量刷新，前者拒绝过期提交，后者允许重新回源。 | `TestManagerWaitRebuiltOwnerTransitions`、`TestManagerDeleteByPrefixInvalidatesInFlightRefresh` |
+| [元信息](manager_keys.go)、[前缀扫描](redis_prefix_index.go) | 双向区分包裹普通 key 的花括号与显式 tag。直接调用 Store 的 glob 保持通用匹配。 | `TestManagerPrefixScanIsolatesTaggedNamespace`、`TestManagerTaggedPrefixPreservesWrappedResult`、`TestManagerPrefixScanMemberTags` |
+| [Redis 读取](redis_read.go)、[写入](redis_write.go)、[脚本](redis_lua.go) | 读取保持集合和字段缺失语义。部分失败只重试未确认的 UNLINK，按实计数。嵌入脚本与 Redis 参数顺序保持一致。 | `TestRedisStoreUnlinkMixedResults`、[脚本完整性测试](redis_lua_test.go) |
+| [公开用法](example_test.go) | 外部包示例通过公开符号演示回源、命中和批次部分失败，由 Go 测试核对输出。 | `go test -run '^Example' -count=1 .` |
+
+## 共享刷新与 Store 扩展边界
+
+以 `main` 的 `5eda6a8` 为基线。复核时先按入口判断一次调用可否共享，再检查 Redis 实际写入与返回值。以下用例都能单独运行，涉及并发的用例通过信号控制先后顺序。
+
+| 调用链 | 维护约束 | 回归 |
+| --- | --- | --- |
+| `RefreshByKey → refreshWithSingleflight → executeRefreshWithLock` | 发起方退出时，等待者可以重新竞争。独立的回源失败先于取消时，应保留错误且不重试。 | `TestManagerSingleflightWaiterRetriesAfterLeaderCancel`、`TestManagerSingleflightCancelBeforeCommit`、`TestManagerSingleflightPreservesLoaderCancellation`、`TestManagerSingleflightPreservesLoaderDeadlineAfterLeaderCancel` |
+| `GetOrRefreshWithOptions → refreshTarget → executeRefreshWithLock` | 删除后到达的读穿不能复用旧空代际。复用完成标记时须保留 owner 和剩余 TTL。 | `TestManagerEmptyGenerationAfterSourceChange`、`TestManagerGetOrRefreshReloadsAfterDeleteDuringLocalFlight`、`TestManagerGetOrRefreshReloadsAfterDeleteDuringRemoteWait` |
+| `refreshWithSingleflight → refreshTarget → waitRebuilt` | 显式刷新和预热在本地提交放锁前结束合并。等待远端时，晚于最后持锁证据的请求重新竞争。 | `TestManagerRefreshAfterDelete`、`TestManagerRefreshAfterDeleteDuringRemoteWait` |
+| `RefreshByKeysWithSummary`、`RefreshAllWithSummary` | 按项应用取消策略，预取消批次保留结果顺序且不启动刷新。 | `TestManagerPreCanceledRefreshBatch`、`TestManagerRefreshBatchIgnoreCancelCompletesAll` |
+| `refreshWithSingleflight → refreshEvidence` | 外部回源完成时，本地等待者按自己的初读记录复查。已有值不受下一次主动刷新阻塞，空结果不因等待者复查而更新代际。 | `TestManagerSharedReadAfterRemoteCompletion`，单机和 Cluster 的 `shared_read_after_remote_completion` |
+| `ensureRefreshLockOwned → flightError` | 发起方取消中断提交前的复核时，存活的等待者可以重新竞争。实际失锁仍须拒绝写回。 | `TestManagerSingleflightCancelDuringOwnerCheck`、`TestManagerPreservesLockLossCause`，单机和 Cluster 的 `cancel_during_owner_check` |
+| `LoadThroughWithOptions → readLookupValue → matchesHashFields`、`applyRefresh → storeFields` | 装饰器改写读取或提交参数不得改变回源与回读范围。列数相同但列名不同仍是未命中。 | `TestManagerOwnsHashReadFields`、`TestManagerOwnsHashCommitFields` |
+| `prefixScan → DeletePatternGuarded` | 只核对 Manager 生成的歧义模式。装饰器复用 context 调用其它 glob 不得漏删。 | `TestPrefixScanContextOnlyFiltersGeneratedPatterns` |
+| `unlinkKeys` | 只重试未确认项。最终错误保留本轮命令与管道的独立原因，已成功的重试不再携带上一轮错误。 | `TestRedisStoreUnlinkMixedResults`、`TestRedisStoreUnlinkRetryReportsPendingCause` |
+
+## 第十六轮缓存一致性与批量性能复核
+
+以 `main` 的 `5eda6a8fd963d83334adb92d3b94435afc944d74` 为基线，在独立源码目录比较两个版本。范围限于本库和自带示例。按 [README](README.md) 的读穿、前缀全量替换和指标约定，以及 `types.go`、`store.go` 的公开类型和接口推导预期。以下行号对应本轮候选。
+
+### 入口与判定
+
+| 入口及调用链 | 原始行为和应保留的边界 | 实现与反例 |
+| --- | --- | --- |
+| `GetOrRefresh → getOrRefresh → executeRefreshWithLock`，`manager.go:932,1231` | 开启负缓存时，1 秒业务值或占位到期后，存活的 30 秒完成标记曾使新请求返回 miss，Loader 累计仅执行 1 次。 | 只比较初读时采样过的代际。前缀根永不写占位，也需要采样。两实例交错时先完成者的空结果只复用一次，新到请求重新回源。见 `TestManagerGetOrRefreshAfterExpiry` 和 `TestManagerLoadThroughClosesFastOwnerWindow`。 |
+| `GetState → resolvePhysical`，`manager.go:1548,2473` | 固定目标优先，注册拒绝前缀重叠，管理页和批量刷新保留注册顺序。 | 只排序前缀查询副本，二分找出不大于请求 key 的最后一项，再核对字面前缀。乱序注册、前缀根、成员、相邻缺口由 `TestManagerPrefixLookupOrder` 覆盖。 |
+| `RefreshAllWithSummary / RefreshByKeysWithSummary / LoadThroughBatchWithBatchOptions → runBatch`，`manager_concurrency.go:13` | 慢项不能阻断余项，逐项报错，取消按条目策略处理。 | 串行直接执行，并发按索引动态领取并独占结果槽。每批并发受条目数和配置约束，硬上限 256，回源仍受单个 Manager 默认 32 个槽限制。`TestManagerBatchSlowItemPreservesProgress` 与 `TestManagerRefreshBatchIgnoreCancelCompletesAll` 检查慢首项、顺序、失败和取消。 |
+| `RefreshByKey → normalizeRefreshEntries → writeRefreshEntries / replacePrefixEntries`，`manager.go:1388`、`manager_state.go:81`、`manager_fields.go:157` | 单 key 最多提交一条，字段刷新不能覆盖其它字段，空集合是 hit。 | 普通快照和占位按原顺序分组，只复用归一化副本。字符串 Hash 在请求字段严格递增、等长且齐全时直接查表，其余输入保留反射及越界优先错误。测试覆盖重复字段、未请求字段留存、快照顺序和 TTL。 |
+| `DeleteByPrefix → deleteByPrefixUnlocked` 与 `RefreshByKey → ReplacePrefix`，`manager_state.go:136`、`manager.go:740` | 普通前缀下的成员自带 tag 时，旧 SCAN 漏掉五类元信息。缺少扫描能力的 Store 也被记为已扫描。 | 保留原 glob 字面量转义并补充直接拼成员 key 的模式。仅首次实际下发模式时计数。未开启降级仍拒绝，固定 tag 仍为 6 个模式。见 `TestManagerPrefixScanMemberTags`、`TestManagerDeleteCancelledBeforeScan` 和能力测试。 |
+| `RedisStore.ReplacePrefix → validateGuardedKeys → writePreparedEntriesGuarded`，`redis_prefix_index.go:140`、`redis_guard.go:67–98` | 后一批业务 key 与锁重名或跨槽时，原先可先提交第一批。 | 所有业务 key 在修改 ready 前完成检查。Go 组装脚本命令时仍校验同槽与临时 key，Lua 提交时复核 owner。无效第二批在模拟 Cluster 的测试中发送 0 条 Redis 命令。逐批提交，不提供跨批回滚。 |
+| `DeletePrefixIndexKeys → trustedPrefixIndexShards → runDeleteBatch`，`redis_prefix_index.go:552`、`manager_concurrency.go:41` | 同批缺哨兵与 WRONGTYPE 的顺序曾决定是否误扫。分片探测全部失败时仍发起 64 次调用。 | 真实命令错误优先，保留 ready 并返回错误。单纯失信按原策略撤销 ready。分片最多 8 个 worker，遇错取消，已确认删除量保留。ZSCAN 按成员、分值成对读取，原始字节、哨兵、保留项和部分计数均有断言。 |
+
+### 文件覆盖与同步
+
+本轮文件集合与下方第十五轮的 80 项文件清单相同。按当前调用职责复查，未新增目录、依赖、公开接口或脚本。既有分散测试继续在对应断言和基准所在文件内扩展。
+
+| 范围 | 本轮处置 |
+| --- | --- |
+| Manager | 修改 `manager.go`、`manager_concurrency.go`、`manager_state.go`、`manager_fields.go`。复查 `manager_config.go` 的超时、代际与并发校验，保留原默认值。 |
+| Redis | 修改 `redis_guard.go`、`redis_store.go`、`redis_fields_empty.go`、`redis_prefix_index.go`。核对 `redis_lua.go` 和 `redis_scripts/*.lua` 的锁顺序、owner、字段、分片、TTL、临时 key 和部分失败处理。15 份 Lua 内容不变。 |
+| 公开契约及示例 | `types.go`、`store.go`、`admin_response.go`、`refresh_response.go`、`prometheus_metrics.go` 和 `example/admin_integration/main.go` 不变，核对错误、JSON、指标标签和示例 HTTP 调用。 |
+| 测试及基准 | 43 个测试文件随库和示例运行。更新 `manager_test.go`、`manager_state_regression_test.go`、`manager_fields_performance_test.go`、`manager_lookup_performance_test.go`、`production_safety_regression_test.go`、`redis_prefix_index_guard_test.go`、`redis_prefix_index_performance_test.go`、`redis_collection_performance_test.go`、`redis_write_args_test.go`。其余保留。 |
+| 模块与文档 | `go.mod`、`go.sum`、`LICENSE` 保持原样。`README.md` 说明读穿代际和扫描成本，[BENCHMARKS.md](BENCHMARKS.md) 列出前后测量和限制。 |
+
+### 失败分类与恢复
+
+| 正常逻辑缺陷 | 极端运行条件 | 验证环境阻塞 |
+| --- | --- | --- |
+| 在健康依赖下复现短 TTL 读穿、普通前缀漏清、无能力误报指标和后批参数错误。按上表修正。在复核时补测前缀根跨实例合并和扫描前取消，分别要求同轮仅调用一次 Loader 及零次扫描、零次降级计数。 | 注入分片探测失败、哨兵缺失并存 WRONGTYPE、尾部验信失败，检查原始错误、保留数据、已确认计数及并发上限。候选处理符合预期。未模拟真实集群切主、长期过载或整套 Redis 停机。 | 本地 amd64 工具链无法完成 arm64 竞态构建，改用原生 Go 1.26.8。使用已有隔离测试前缀运行单机和 Cluster 组，未跳过真实 Redis 用例。 |
+
+普通前缀需要扫描时由 6 个模式增加到 11 个，默认串行，每个模式需要扫描至无待删项。可信索引路径不增加全库扫描。若过去存在索引外的遗漏占位，按 README 的维护步骤仅对受影响前缀对账。已有包裹式元信息模式与另一 Manager 将该业务前缀用作命名空间开头的 hash tag 时可能相交，部署方应避免这类命名。未改变 key 编码、TTL、配置和数据结构，无 SQL 迁移或统一清缓存要求。
+
+### 本轮验证
+
+在源码根目录使用 Go 1.26.8、Redis 8.2.2 单机及 Redis 8.2.7 Cluster。执行 `go test -mod=readonly -count=1 -json ./...` 及相同范围的 `-race`，各 1,022 项测试与子测试通过，零失败、零跳过。快速 owner、取消、短 TTL、混合 tag、部分 Hash、慢项、分片失败等定向测试以 `-count=10 -shuffle=20261213` 重跑通过。比较导出文档用 `go doc -all .`。注释扫描的 34 条提示与基线相同，涉及嵌入脚本和示例字段，逐项依据见第十四轮。Redis 字面量提示对应默认前缀、进程内 flight 名和示例前缀。
+
 ## 第十五轮生产复核
 
 2026-09-09 以 `main` 的 `7d54bf426f18146211d120c502b311ed0ed7418d` 为起点，重新检查全部 80 个跟踪文件：16 个生产 Go、43 个测试 Go、15 个 Lua、2 个模块文件及 4 份文档/许可。复核从 Manager 公开入口追到 singleflight、分布式锁、Loader、代际、Redis 写删、完成状态和指标；Redis 分区逐项对照 Go 与 Lua 的 KEYS/ARGV、同槽、TTL、索引完整性及失败返回。本轮仍只检查 table-cache，不读取或修改消费者项目。

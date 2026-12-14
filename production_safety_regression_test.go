@@ -19,6 +19,7 @@ type delayedAcquireStore struct {
 	*RedisStore
 	started chan struct{}
 	release chan struct{}
+	gateCtx context.Context // gateCtx 可将测试屏障的期限与刷新取消分开，默认跟随刷新。
 	once    sync.Once
 }
 
@@ -26,24 +27,12 @@ type delayedAcquireStore struct {
 func (s *delayedAcquireStore) AcquireRefreshLock(ctx context.Context, key string, value string, ttl time.Duration) (bool, string, error) {
 	s.once.Do(func() {
 		close(s.started)
-		select {
-		case <-s.release:
-		case <-ctx.Done():
+		waitCtx := ctx
+		if s.gateCtx != nil {
+			waitCtx = s.gateCtx
 		}
+		_ = waitForRefreshSignal(waitCtx, s.release)
 	})
-	return s.RedisStore.AcquireRefreshLock(ctx, key, value, ttl)
-}
-
-// notifyAcquireStore 在第一次锁申请时通知测试，不改变真实锁行为。
-type notifyAcquireStore struct {
-	*RedisStore
-	started chan struct{}
-	once    sync.Once
-}
-
-// AcquireRefreshLock 通知第一次锁申请后复用真实 Redis 锁。
-func (s *notifyAcquireStore) AcquireRefreshLock(ctx context.Context, key string, value string, ttl time.Duration) (bool, string, error) {
-	s.once.Do(func() { close(s.started) })
 	return s.RedisStore.AcquireRefreshLock(ctx, key, value, ttl)
 }
 
@@ -288,12 +277,14 @@ func TestRefreshSnapshotDoesNotBypassDecoratedRead(t *testing.T) {
 // TestManagerLoadThroughClosesFastOwnerWindow 验证数据命中与不落 marker 的空结果都只回源一次。
 func TestManagerLoadThroughClosesFastOwnerWindow(t *testing.T) {
 	for _, test := range []struct {
-		name      string
-		withValue bool
-		wantState LookupState
+		name       string
+		withValue  bool
+		fullPrefix bool
+		wantState  LookupState
 	}{
 		{name: "value", withValue: true, wantState: LookupStateHit},
 		{name: "empty without marker", wantState: LookupStateMiss},
+		{name: "empty prefix with member markers", fullPrefix: true, wantState: LookupStateMiss},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			server := runStandaloneRedis(t)
@@ -321,6 +312,11 @@ func TestManagerLoadThroughClosesFastOwnerWindow(t *testing.T) {
 				return nil, nil
 			}
 			target := Target{Index: "fast-owner", Key: "fast-owner", Type: TypeString, Loader: loader}
+			if test.fullPrefix {
+				// 成员允许负缓存，全量空快照仍不在前缀根写占位。
+				target.Key += ":"
+				target.AllowEmptyMarker = true
+			}
 			managerA, err := newTestManager(NewRedisStore(clientA), []Target{target}, WithWait(time.Millisecond, 200))
 			if err != nil {
 				t.Fatalf("newTestManager(A) error = %v", err)
@@ -334,7 +330,9 @@ func TestManagerLoadThroughClosesFastOwnerWindow(t *testing.T) {
 			if err != nil {
 				t.Fatalf("newTestManager(B) error = %v", err)
 			}
-			key := defaultPhysicalKey("fast-owner")
+			key := defaultPhysicalKey(target.Key)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
 			type lookupResponse struct {
 				result LookupResult
 				err    error
@@ -342,18 +340,26 @@ func TestManagerLoadThroughClosesFastOwnerWindow(t *testing.T) {
 			responseA := make(chan lookupResponse, 1)
 			go func() {
 				var value string
-				result, err := managerA.GetOrRefresh(context.Background(), key, &value)
+				result, err := managerA.GetOrRefresh(ctx, key, &value)
 				responseA <- lookupResponse{result: result, err: err}
 			}()
-			<-loaderStarted
+			select {
+			case <-loaderStarted:
+			case <-ctx.Done():
+				t.Fatal("first request did not enter Loader")
+			}
 			responseB := make(chan lookupResponse, 1)
 			go func() {
 				var value string
-				result, err := managerB.GetOrRefresh(context.Background(), key, &value)
+				result, err := managerB.GetOrRefresh(ctx, key, &value)
 				responseB <- lookupResponse{result: result, err: err}
 			}()
 			// B 已读到 miss 但尚未抢锁，先让 A 发布完成结果再释放 B。
-			<-storeB.started
+			select {
+			case <-storeB.started:
+			case <-ctx.Done():
+				t.Fatal("second request did not reach the lock")
+			}
 			close(releaseLoader)
 			first := <-responseA
 			if first.err != nil {
@@ -364,6 +370,9 @@ func TestManagerLoadThroughClosesFastOwnerWindow(t *testing.T) {
 			if ownerA == "" {
 				t.Fatal("first refresh result owner is empty")
 			}
+			// 推进虚拟时间，区分保留旧完成标记和使用相同 owner 重设 TTL。
+			server.FastForward(time.Second)
+			remaining := server.TTL(resultKey)
 			close(storeB.release)
 			second := <-responseB
 			if second.err != nil {
@@ -376,8 +385,15 @@ func TestManagerLoadThroughClosesFastOwnerWindow(t *testing.T) {
 				t.Fatalf("loader calls = %d, want 1", calls)
 			}
 			ownerB := clientB.Get(context.Background(), resultKey).Val()
-			if ownerB == "" || ownerB == ownerA {
-				t.Fatalf("second owner = %q, want non-empty value different from %q", ownerB, ownerA)
+			if ownerB != ownerA || remaining <= 0 || server.TTL(resultKey) != remaining {
+				t.Fatalf("reused generation changed: owner=%q, ttl=%s, want %q and %s", ownerB, server.TTL(resultKey), ownerA, remaining)
+			}
+			// 新到的请求不能一直复用上轮没有业务值的完成标记。
+			if test.wantState == LookupStateMiss {
+				next, err := managerA.GetOrRefresh(ctx, key, nil)
+				if err != nil || next.State != LookupStateMiss || !next.Refreshed || loaderCalls.Load() != 2 {
+					t.Fatalf("next lookup = %+v, %v, loader calls = %d, want 2", next, err, loaderCalls.Load())
+				}
 			}
 		})
 	}
@@ -385,6 +401,8 @@ func TestManagerLoadThroughClosesFastOwnerWindow(t *testing.T) {
 
 // TestDistributedScheduledAndLoadThroughScopesStayIsolated 验证跨实例 scheduled 空结果不会吞掉请求型空值语义。
 func TestDistributedScheduledAndLoadThroughScopesStayIsolated(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 	server := runStandaloneRedis(t)
 	clientA := redis.NewClient(&redis.Options{Addr: server.Addr()})
 	clientB := redis.NewClient(&redis.Options{Addr: server.Addr()})
@@ -414,14 +432,17 @@ func TestDistributedScheduledAndLoadThroughScopesStayIsolated(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newTestManager(A) error = %v", err)
 	}
-	storeB := &notifyAcquireStore{RedisStore: NewRedisStore(clientB), started: make(chan struct{})}
+	storeB := &lockContentionStore{RedisStore: NewRedisStore(clientB), contended: make(chan struct{})}
 	managerB, err := newTestManager(storeB, []Target{target}, WithWait(time.Millisecond, 200))
 	if err != nil {
 		t.Fatalf("newTestManager(B) error = %v", err)
 	}
+	storeB.lockKey = managerA.lockKey(defaultPhysicalKey("distributed-scope"))
 	scheduledDone := make(chan error, 1)
-	go func() { scheduledDone <- managerA.RefreshAll(context.Background()) }()
-	<-loaderStarted
+	go func() { scheduledDone <- managerA.RefreshAll(ctx) }()
+	if err := waitForRefreshSignal(ctx, loaderStarted); err != nil {
+		t.Fatalf("scheduled Loader did not start: %v", err)
+	}
 	type lookupResponse struct {
 		result LookupResult
 		err    error
@@ -429,10 +450,13 @@ func TestDistributedScheduledAndLoadThroughScopesStayIsolated(t *testing.T) {
 	requestedDone := make(chan lookupResponse, 1)
 	go func() {
 		var value string
-		result, err := managerB.GetOrRefresh(context.Background(), defaultPhysicalKey("distributed-scope"), &value)
+		result, err := managerB.GetOrRefresh(ctx, defaultPhysicalKey("distributed-scope"), &value)
 		requestedDone <- lookupResponse{result: result, err: err}
 	}()
-	<-storeB.started
+	// 请求必须先实际遇到定时刷新的锁，才能验证两种空结果没有相互复用。
+	if err := waitForRefreshSignal(ctx, storeB.contended); err != nil {
+		t.Fatalf("read-through did not contend for the scheduled refresh lock: %v", err)
+	}
 	close(releaseLoader)
 	if err := <-scheduledDone; err != nil {
 		t.Fatalf("RefreshAll() error = %v", err)
@@ -454,8 +478,7 @@ func TestRefreshOperationHasTotalBudget(t *testing.T) {
 	manager, err := NewManager(&neverOwnedStore{}, []Target{{
 		Index: "total-budget", Key: "total-budget", Type: TypeString,
 		Loader: func(context.Context, LoadParams) ([]Entry, error) {
-			t.Fatal("loader must not run without the lock")
-			return nil, nil
+			return loaderFailure(t, "loader must not run without the lock")
 		},
 	}}, WithLockTTL(minLockTTL), WithLoaderTimeout(time.Millisecond), WithWait(minWaitStep, 1), WithRebuildContextPolicy(RebuildContextIgnoreCancel))
 	if err != nil {
@@ -772,6 +795,8 @@ func TestSafeDefaultsAndTypedNilOptions(t *testing.T) {
 
 // TestPrefixDeleteEpochEvictionInvalidatesStaleRefresh 验证删除代际丢失时旧单 key Loader 不能复活数据。
 func TestPrefixDeleteEpochEvictionInvalidatesStaleRefresh(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 	server := runStandaloneRedis(t)
 	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
 	t.Cleanup(func() { _ = client.Close() })
@@ -795,30 +820,34 @@ func TestPrefixDeleteEpochEvictionInvalidatesStaleRefresh(t *testing.T) {
 	key := defaultPhysicalKey("epoch-evict:1")
 	prefix := defaultPhysicalKey("epoch-evict:")
 	refreshDone := make(chan error, 1)
-	go func() { refreshDone <- manager.RefreshByKey(context.Background(), key) }()
-	<-loaderStarted
+	go func() { refreshDone <- manager.RefreshByKey(ctx, key) }()
+	if err := waitForRefreshSignal(ctx, loaderStarted); err != nil {
+		t.Fatalf("single Loader did not start: %v", err)
+	}
 	target := manager.prefixTargetsM[prefix]
 	deleteEpochKey := manager.prefixDeleteEpochKey(target.Key)
-	if value := client.Get(context.Background(), deleteEpochKey).Val(); value == "" {
+	if value := client.Get(ctx, deleteEpochKey).Val(); value == "" {
 		t.Fatal("refresh did not establish a non-empty delete epoch")
 	}
-	if err := manager.DeleteByPrefix(context.Background(), prefix); err != nil {
+	if err := manager.DeleteByPrefix(ctx, prefix); err != nil {
 		t.Fatalf("DeleteByPrefix() error = %v", err)
 	}
-	if err := client.Del(context.Background(), deleteEpochKey).Err(); err != nil {
+	if err := client.Del(ctx, deleteEpochKey).Err(); err != nil {
 		t.Fatalf("Del(delete epoch) error = %v", err)
 	}
 	close(releaseLoader)
 	if err := <-refreshDone; !stdErrors.Is(err, ErrRefreshInvalidated) {
 		t.Fatalf("RefreshByKey() error = %v, want ErrRefreshInvalidated", err)
 	}
-	if exists := client.Exists(context.Background(), key).Val(); exists != 0 {
+	if exists := client.Exists(ctx, key).Val(); exists != 0 {
 		t.Fatalf("stale key exists = %d, want 0", exists)
 	}
 }
 
 // TestPrefixMemberEpochEvictionInvalidatesFullSnapshot 验证成员删除代际丢失时旧全量快照不能复活成员。
 func TestPrefixMemberEpochEvictionInvalidatesFullSnapshot(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 	server := runStandaloneRedis(t)
 	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
 	t.Cleanup(func() { _ = client.Close() })
@@ -842,24 +871,26 @@ func TestPrefixMemberEpochEvictionInvalidatesFullSnapshot(t *testing.T) {
 	prefix := defaultPhysicalKey("member-epoch-evict:")
 	key := prefix + "1"
 	refreshDone := make(chan error, 1)
-	go func() { refreshDone <- manager.RefreshByKey(context.Background(), prefix) }()
-	<-loaderStarted
+	go func() { refreshDone <- manager.RefreshByKey(ctx, prefix) }()
+	if err := waitForRefreshSignal(ctx, loaderStarted); err != nil {
+		t.Fatalf("full Loader did not start: %v", err)
+	}
 	target := manager.prefixTargetsM[prefix]
 	memberEpochKey := manager.prefixMemberDeleteEpochKey(target.Key)
-	if value := client.Get(context.Background(), memberEpochKey).Val(); value == "" {
+	if value := client.Get(ctx, memberEpochKey).Val(); value == "" {
 		t.Fatal("full refresh did not establish a non-empty member epoch")
 	}
-	if err := manager.DeleteByKey(context.Background(), key); err != nil {
+	if err := manager.DeleteByKey(ctx, key); err != nil {
 		t.Fatalf("DeleteByKey() error = %v", err)
 	}
-	if err := client.Del(context.Background(), memberEpochKey).Err(); err != nil {
+	if err := client.Del(ctx, memberEpochKey).Err(); err != nil {
 		t.Fatalf("Del(member epoch) error = %v", err)
 	}
 	close(releaseLoader)
 	if err := <-refreshDone; !stdErrors.Is(err, ErrRefreshInvalidated) {
 		t.Fatalf("RefreshByKey(full) error = %v, want ErrRefreshInvalidated", err)
 	}
-	if exists := client.Exists(context.Background(), key).Val(); exists != 0 {
+	if exists := client.Exists(ctx, key).Val(); exists != 0 {
 		t.Fatalf("stale member exists = %d, want 0", exists)
 	}
 }
@@ -964,6 +995,9 @@ func TestPartialHashPositiveRefreshClearsOverlappingNegativeMarker(t *testing.T)
 		t.Fatalf("newTestManager() error = %v", err)
 	}
 	key := defaultPhysicalKey("fields-overlap")
+	if err := client.HSet(t.Context(), key, "keep", "untouched").Err(); err != nil {
+		t.Fatal(err)
+	}
 	if err := manager.RefreshByKey(context.Background(), key, "a", "b"); err != nil {
 		t.Fatalf("RefreshByKey(a,b empty) error = %v", err)
 	}
@@ -984,5 +1018,9 @@ func TestPartialHashPositiveRefreshClearsOverlappingNegativeMarker(t *testing.T)
 	}
 	if result.State != LookupStateHit || value["a"] != "A" || value["b"] != "B" || calls.Load() != 3 {
 		t.Fatalf("result=%+v value=%v calls=%d, want refreshed a/b hit", result, value, calls.Load())
+	}
+	// map[string]string 快速校验也必须使用增量写，不能覆盖未请求字段。
+	if keep, err := client.HGet(t.Context(), key, "keep").Result(); err != nil || keep != "untouched" {
+		t.Fatalf("unrequested field = %q, %v", keep, err)
 	}
 }

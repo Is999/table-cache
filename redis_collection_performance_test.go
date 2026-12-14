@@ -232,6 +232,30 @@ func BenchmarkRedisCollectionWrite(b *testing.B) {
 	}
 }
 
+// BenchmarkRedisGuardedHashArgs 测量已编码 Hash 构造带锁 Lua 参数的开销，覆盖写包含同槽临时 key。
+func BenchmarkRedisGuardedHashArgs(b *testing.B) {
+	store := NewRedisStore(nil, WithDefaultJitterRatio(0))
+	guards := []LockGuard{{Key: "tc:{bench}:lock", Owner: "owner"}}
+	for _, overwrite := range []bool{false, true} {
+		b.Run(fmt.Sprintf("overwrite=%t/5000", overwrite), func(b *testing.B) {
+			// 计时前完成编码，循环只构造提交参数，不发送 Redis 命令。
+			entry, err := store.prepareWriteEntry(Entry{
+				Key: "tc:{bench}:hash", Type: TypeHash, Value: collectionWriteValue(TypeHash, 5000),
+				TTL: time.Minute, Overwrite: new(overwrite),
+			})
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, _, err := store.prepareGuardedMutation(guards, &entry, nil); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 // BenchmarkNormalizeMapReflection 单独观察反射 Hash 编码的临时分配，不把 Redis 网络波动混入结果。
 func BenchmarkNormalizeMapReflection(b *testing.B) {
 	store := NewRedisStore(nil)

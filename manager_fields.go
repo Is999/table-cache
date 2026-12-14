@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -46,19 +47,16 @@ func (m *Manager) refreshReadyName(key string, fields []string) string {
 
 // refreshRequestName 按刷新来源隔离 flight，避免复用不同的空值语义。
 func (m *Manager) refreshRequestName(key string, fields []string, options refreshOptions) string {
-	name := m.refreshReadyName(key, fields)
-	if options.missTriggered {
-		name += "|scope=load_through"
-	} else if options.requested {
-		name += "|scope=requested"
-	} else {
-		name += "|scope=scheduled"
+	name := m.refreshReadyName(key, fields) + "|scope=" + options.scope()
+	if options.flightToken != "" {
+		// 单次覆盖项可能改变加载语义，必须独立于同 key 的其它请求。
+		return name + "|request=" + options.flightToken
 	}
-	if options.flightToken == "" {
-		return name
+	if options.sampledResult && options.observedResultReady {
+		// 初读时已看到该代际的请求，不能合入还可以复用它的旧请求。整键和字段读取都遵守这一边界。
+		return name + "|observed=" + options.observedResult
 	}
-	// 单次覆盖项可能改变加载语义，必须独立于同 key 的其它请求。
-	return name + "|request=" + options.flightToken
+	return name
 }
 
 // hasLoadThroughOverride 将显式覆盖的刷新独立执行；Fields 已用集合签名隔离，无需另加请求标识。
@@ -72,7 +70,7 @@ func (m *Manager) validateFieldsRequest(target Target, key string, fields []stri
 		return nil
 	}
 	// fields 不能把前缀全量刷新降为单 Hash 操作。
-	if strings.HasSuffix(target.Key, ":") && key == target.Key {
+	if target.isFullPrefix(key) {
 		return errors.Wrapf(ErrPartialHashUnsupported, "缓存目标[%s]的前缀全量入口不支持fields", target.Index)
 	}
 	if target.Type != TypeHash {
@@ -93,16 +91,24 @@ func (m *Manager) validateFieldsRequest(target Target, key string, fields []stri
 	return nil
 }
 
+// storeFields 让自定义 Store 只接触字段副本，避免读取或提交改写后续回读范围。内置 Store 自行复制。
+func (m *Manager) storeFields(fields []string) []string {
+	if _, builtin := m.store.(*RedisStore); builtin {
+		return fields
+	}
+	return slices.Clone(fields)
+}
+
 // readLookupValue 按请求范围读取缓存；fields 缺少任一字段都视为 miss。
-func (m *Manager) readLookupValue(ctx context.Context, target Target, params LoadParams) (any, error) {
+func (m *Manager) readLookupValue(ctx context.Context, params *LoadParams) (any, error) {
 	if len(params.Fields) == 0 {
-		return m.store.Read(ctx, params.Key, target.Type)
+		return m.store.Read(ctx, params.Key, params.Target.Type)
 	}
-	if err := m.validateFieldsRequest(target, params.Key, params.Fields); err != nil {
-		return nil, errors.Tag(err)
+	store, ok := m.store.(CollectionPageStore)
+	if !ok {
+		return nil, errors.Tag(ErrPartialHashUnsupported)
 	}
-	store := m.store.(CollectionPageStore)
-	page, err := store.ReadPage(ctx, params.Key, TypeHash, ReadPageOptions{Fields: params.Fields})
+	page, err := store.ReadPage(ctx, params.Key, TypeHash, ReadPageOptions{Fields: m.storeFields(params.Fields)})
 	if err != nil {
 		return nil, errors.Tag(err)
 	}
@@ -110,7 +116,8 @@ func (m *Manager) readLookupValue(ctx context.Context, target Target, params Loa
 	if !ok {
 		return nil, errors.Errorf("缓存key[%s]的fields读取结果类型错误", params.Key)
 	}
-	if len(values) != len(params.Fields) {
+	// 仅判断数量会把等量的其它字段误当作本次命中。
+	if !matchesHashFields(params.Fields, values) {
 		return nil, errors.Tag(ErrCacheMiss)
 	}
 	return values, nil
@@ -123,6 +130,11 @@ func normalizePartialHashEntry(key string, fields []string, entry Entry) (Entry,
 	}
 	if entry.Overwrite != nil && *entry.Overwrite {
 		return Entry{}, errors.Wrapf(ErrPartialHashUnsupported, "fields刷新不能覆盖整个Hash key[%s]", key)
+	}
+	// 常用字符串 Hash 可直接查表。字段未归一化或集合不同时，沿用下方校验以优先报告越界字段。
+	if values, ok := entry.Value.(map[string]string); ok && matchesHashFields(fields, values) {
+		entry.Overwrite = new(false)
+		return entry, nil
 	}
 	value := reflect.ValueOf(entry.Value)
 	if value.Kind() != reflect.Map || value.Type().Key().Kind() != reflect.String {
@@ -146,6 +158,22 @@ func normalizePartialHashEntry(key string, fields []string, entry Entry) (Entry,
 	// 只替换本次字段，保留同一 Hash 中未请求的业务值。
 	entry.Overwrite = new(false)
 	return entry, nil
+}
+
+// matchesHashFields 以严格递增保证每个请求字段只计一次，等长且全部存在即可排除额外字段。
+func matchesHashFields(fields []string, values map[string]string) bool {
+	if len(fields) != len(values) {
+		return false
+	}
+	for i, field := range fields {
+		if i > 0 && fields[i-1] >= field {
+			return false
+		}
+		if _, ok := values[field]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // fieldsEmptyKey 为一个业务 Hash 共用字段负缓存 registry，各字段集合由签名区分。
@@ -174,7 +202,7 @@ func (m *Manager) writeFieldsEmptyMarker(ctx context.Context, target Target, key
 	registryKey := m.fieldsEmptyKey(key)
 	// 先登记索引，后续占位提交失败只留下可清理的冗余成员。
 	if indexMutation, ok := m.prefixIndexMutation(target, []string{registryKey}, m.prefixKeyIndexTTL); ok {
-		if err := m.applyStoreMutation(ctx, StoreMutation{Guards: guards, AddIndex: []PrefixIndexMutation{indexMutation}}); err != nil {
+		if err := m.store.ApplyMutation(ctx, StoreMutation{Guards: guards, AddIndex: []PrefixIndexMutation{indexMutation}}); err != nil {
 			return errors.Tag(err)
 		}
 	}
@@ -182,5 +210,5 @@ func (m *Manager) writeFieldsEmptyMarker(ctx context.Context, target Target, key
 	if ttl <= 0 {
 		ttl = m.emptyTTL
 	}
-	return store.ReplaceFieldsWithEmpty(ctx, guards, key, registryKey, fieldsID(fields), fields, ttl)
+	return store.ReplaceFieldsWithEmpty(ctx, guards, key, registryKey, fieldsID(fields), m.storeFields(fields), ttl)
 }

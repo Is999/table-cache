@@ -13,7 +13,6 @@ import (
 
 	"github.com/Is999/go-utils/errors"
 	"github.com/redis/go-redis/v9"
-	"golang.org/x/sync/errgroup"
 )
 
 const (
@@ -81,7 +80,7 @@ func EscapeRedisGlobLiteral(value string) string {
 
 // addPrefixIndexKeysGuarded 忽略空登记，其余索引写入必须携带共同前缀锁。
 func (s *RedisStore) addPrefixIndexKeysGuarded(ctx context.Context, indexKey string, ttl time.Duration, guards []LockGuard, keys ...string) error {
-	if err := validatePrefixIndexMutation(indexKey, ttl, guards, keys); err != nil {
+	if err := s.validatePrefixIndexMutation(indexKey, ttl, guards, keys); err != nil {
 		return errors.Tag(err)
 	}
 	indexKey = strings.TrimSpace(indexKey)
@@ -93,17 +92,11 @@ func (s *RedisStore) addPrefixIndexKeysGuarded(ctx context.Context, indexKey str
 }
 
 // validatePrefixIndexMutation 不改输入；整批提交前复用此校验，防止后项无效时留下前项索引。
-func validatePrefixIndexMutation(indexKey string, ttl time.Duration, guards []LockGuard, keys []string) error {
+func (s *RedisStore) validatePrefixIndexMutation(indexKey string, ttl time.Duration, guards []LockGuard, keys []string) error {
 	if strings.TrimSpace(indexKey) == "" {
 		return nil
 	}
-	var hasMembers, reserved bool
-	for _, key := range keys {
-		key = strings.TrimSpace(key)
-		hasMembers = hasMembers || key != ""
-		reserved = reserved || key == prefixIndexSentinel
-	}
-	if !hasMembers {
+	if !slices.ContainsFunc(keys, func(key string) bool { return strings.TrimSpace(key) != "" }) {
 		return nil
 	}
 	if ttl < time.Millisecond {
@@ -113,9 +106,25 @@ func validatePrefixIndexMutation(indexKey string, ttl time.Duration, guards []Lo
 	if len(guards) == 0 {
 		return errors.Wrapf(ErrInvalidConfig, "前缀索引变更必须持有与全量替换和删除共用的锁guard")
 	}
-	// 同名 ZSet 成员会覆盖哨兵，现有索引协议无法同时表达二者。
-	if reserved {
+	return s.validateIndexMembers(guards, keys)
+}
+
+// validateIndexMembers 按后续带锁删除的约束检查每个成员，包括仅登记而不写入的保留项。
+func (s *RedisStore) validateIndexMembers(guards []LockGuard, members []string) error {
+	// 保留哨兵冲突的错误优先级，即使同批还含跨槽项也返回 ErrInvalidConfig。
+	if slices.ContainsFunc(members, func(key string) bool { return strings.TrimSpace(key) == prefixIndexSentinel }) {
 		return errors.Wrapf(ErrInvalidConfig, "前缀索引成员不能使用内部保留值[%q]", prefixIndexSentinel)
+	}
+	keys := guardKeys(guards, 1)
+	for _, member := range members {
+		key := strings.TrimSpace(member)
+		if key == "" {
+			continue
+		}
+		// 复用锁前段，避免为大快照中的每个成员单独分配切片。
+		if err := s.validateGuardedKeys(append(keys, key), len(guards)); err != nil {
+			return errors.Tag(err)
+		}
 	}
 	return nil
 }
@@ -152,9 +161,6 @@ func (s *RedisStore) ReplacePrefix(ctx context.Context, mutation PrefixReplaceMu
 	if len(guards) == 0 {
 		return 0, errors.Errorf("安全前缀替换缺少锁guard")
 	}
-	if err := s.ValidatePrefixMutation(ctx, mutation.Prefix); err != nil {
-		return 0, errors.Tag(err)
-	}
 	indexEnabled := mutation.IndexKey != ""
 	if indexEnabled && mutation.IndexTTL < time.Millisecond {
 		return 0, errors.Errorf("安全前缀替换的索引TTL不能小于1ms")
@@ -171,12 +177,26 @@ func (s *RedisStore) ReplacePrefix(ctx context.Context, mutation PrefixReplaceMu
 		}
 	}
 	keepKeys := prefixReplaceKeepKeys(entries, mutation.KeepKeys)
-	// 保留集合也包含空值、完成标记等内部 key，清理阶段不能仅按业务 Entry 判断。
+	// 索引会登记写入项与额外保留项的并集，必须在任何 ready 或索引变更前完成预检。
+	if indexEnabled {
+		if err := s.validateIndexMembers(guards, keepKeys); err != nil {
+			return 0, errors.Tag(err)
+		}
+	} else {
+		// 无索引时额外保留项只用于过滤扫描结果，只有写入项会作为 Lua 的业务 key。
+		keys := guardKeys(guards, 1)
+		for i := range prepared {
+			if err := s.validateGuardedKeys(append(keys, prepared[i].key), len(guards)); err != nil {
+				return 0, errors.Tag(err)
+			}
+		}
+	}
+	// 单机客户端首次确认拓扑需要访问 Redis，放在输入校验之后。
+	if err := s.ValidatePrefixMutation(ctx, mutation.Prefix); err != nil {
+		return 0, errors.Tag(err)
+	}
 	keepSet := make(map[string]struct{}, len(keepKeys))
 	for _, key := range keepKeys {
-		if indexEnabled && key == prefixIndexSentinel {
-			return 0, errors.Wrapf(ErrInvalidConfig, "前缀索引成员不能使用内部保留值[%q]", prefixIndexSentinel)
-		}
 		keepSet[key] = struct{}{}
 	}
 	var ready bool
@@ -198,7 +218,6 @@ func (s *RedisStore) ReplacePrefix(ctx context.Context, mutation PrefixReplaceMu
 	if len(patterns) == 0 {
 		return 0, errors.Errorf("安全前缀替换需要有效DeletePatterns完成旧快照对账")
 	}
-	mutation.DeletePatterns = patterns
 	if mutation.ReadyKey != "" {
 		// 提交完成前不恢复 ready，失败后的显式删除不能误用这份未完成的索引。
 		if _, err := s.runGuardedMutation(ctx, s.client, guards, nil, []string{mutation.ReadyKey}); err != nil {
@@ -231,11 +250,11 @@ func (s *RedisStore) ReplacePrefix(ctx context.Context, mutation PrefixReplaceMu
 		deleted, err = s.deletePrefixIndexKeysGuarded(ctx, mutation.IndexKey, count, keepSet, guards)
 		if errors.Is(err, ErrPrefixIndexUntrusted) {
 			var scanDeleted int64
-			scanDeleted, err = s.deletePatternsExceptGuarded(ctx, mutation.DeletePatterns, count, keepSet, guards)
+			scanDeleted, err = s.deletePatternsExceptGuarded(ctx, patterns, count, keepSet, guards)
 			deleted += scanDeleted
 		}
 	} else {
-		deleted, err = s.deletePatternsExceptGuarded(ctx, mutation.DeletePatterns, count, keepSet, guards)
+		deleted, err = s.deletePatternsExceptGuarded(ctx, patterns, count, keepSet, guards)
 	}
 	if err != nil {
 		return deleted, errors.Tag(err)
@@ -262,12 +281,24 @@ func (s *RedisStore) prefixIndexReady(ctx context.Context, readyKey string, inde
 
 // prefixReplaceKeepKeys 汇总快照与显式保留的内部标记；裁剪、去重不修改调用方切片。
 func prefixReplaceKeepKeys(entries []Entry, keys []string) []string {
-	result := make([]string, 0, len(entries)+len(keys))
-	result = append(result, keys...)
-	for _, entry := range entries {
-		result = append(result, entry.Key)
+	// Manager 按写入顺序传入同名保留项；相同部分只收集一次，其余仍取并集。
+	shared := 0
+	for shared < min(len(entries), len(keys)) && entries[shared].Key == keys[shared] {
+		shared++
 	}
-	return uniqueSortedKeys(cleanRedisKeys(result))
+	result := make([]string, 0, len(entries)+len(keys)-shared)
+	appendKey := func(key string) {
+		if key = strings.TrimSpace(key); key != "" {
+			result = append(result, key)
+		}
+	}
+	for _, key := range keys {
+		appendKey(key)
+	}
+	for i := shared; i < len(entries); i++ {
+		appendKey(entries[i].Key)
+	}
+	return uniqueSortedKeys(result)
 }
 
 // addPrefixIndexKeysGuardedInternal 按成员哈希写入索引，每批提交复核 owner，禁止失锁后修复可信状态。
@@ -315,26 +346,14 @@ func (s *RedisStore) activatePrefixIndexShards(ctx context.Context, indexKey str
 	if err != nil {
 		return nil, errors.Tag(err)
 	}
-	activeKey := prefixIndexActiveKey(indexKey)
-	keys := make([]string, 0, len(guards)+2)
-	args := make([]any, 0, len(guards)+len(shards)+2)
-	args = append(args, len(guards))
-	for _, guard := range guards {
-		keys = append(keys, guard.Key)
-		args = append(args, guard.Owner)
-	}
-	keys = append(keys, activeKey, indexKey)
-	if err := rejectGuardKeyOverlap(guards, activeKey, indexKey); err != nil {
+	keys := append(guardKeys(guards, 2), prefixIndexActiveKey(indexKey), indexKey)
+	if err := s.validateGuardedKeys(keys, len(guards)); err != nil {
 		return nil, errors.Tag(err)
 	}
+	args := guardArgs(guards, len(shards)+1)
 	args = append(args, ttlMilliseconds(scaleDuration(ttl, 3)))
 	for _, shard := range shards {
 		args = append(args, shard)
-	}
-	if s.knownDistributedClient() {
-		if err := validateSameRedisSlot(keys); err != nil {
-			return nil, errors.Tag(err)
-		}
 	}
 	values, err := prefixIndexActivateScript.Run(ctx, s.client, keys, args...).Slice()
 	if err != nil {
@@ -378,18 +397,9 @@ func (s *RedisStore) writePrefixIndexGroups(ctx context.Context, indexKey string
 	for _, shard := range shards {
 		// 同一分片的所有批次使用相同 key；guard owner 仍由每批 Lua 在提交时检查。
 		shardKey := prefixIndexShardKey(indexKey, shard)
-		keys := make([]string, 0, len(guards)+1)
-		for _, guard := range guards {
-			keys = append(keys, guard.Key)
-		}
-		keys = append(keys, shardKey)
-		if err := rejectGuardKeyOverlap(guards, shardKey); err != nil {
+		keys := append(guardKeys(guards, 1), shardKey)
+		if err := s.validateGuardedKeys(keys, len(guards)); err != nil {
 			return errors.Tag(err)
-		}
-		if s.knownDistributedClient() {
-			if err := validateSameRedisSlot(keys); err != nil {
-				return errors.Tag(err)
-			}
 		}
 		members := groups[shard]
 		// 空分组仍发一批，供全量对账后恢复哨兵并剪枝。
@@ -398,11 +408,7 @@ func (s *RedisStore) writePrefixIndexGroups(ctx context.Context, indexKey string
 			start := min(batchIndex*defaultWriteBatchChunkSize, len(members))
 			end := min(start+defaultWriteBatchChunkSize, len(members))
 			batch := members[start:end]
-			args := make([]any, 0, len(guards)+len(batch)+7)
-			args = append(args, len(guards))
-			for _, guard := range guards {
-				args = append(args, guard.Owner)
-			}
+			args := guardArgs(guards, len(batch)+6)
 			// 分片保存 3×TTL，成员按最近登记时间保留 2×TTL；score 不是业务 key 的到期时间。
 			args = append(args,
 				ttlMilliseconds(scaleDuration(ttl, 3)),
@@ -474,24 +480,11 @@ func (s *RedisStore) preparePrefixIndexRebuild(ctx context.Context, indexKey str
 	if len(guards) == 0 {
 		return errors.Errorf("前缀索引重建缺少锁guard")
 	}
-	activeKey := prefixIndexActiveKey(indexKey)
-	keys := make([]string, 0, len(guards)+2)
-	args := make([]any, 0, len(guards)+3)
-	args = append(args, len(guards))
-	for _, guard := range guards {
-		keys = append(keys, guard.Key)
-		args = append(args, guard.Owner)
-	}
-	keys = append(keys, activeKey, indexKey)
-	if err := rejectGuardKeyOverlap(guards, activeKey, indexKey); err != nil {
+	keys := append(guardKeys(guards, 2), prefixIndexActiveKey(indexKey), indexKey)
+	if err := s.validateGuardedKeys(keys, len(guards)); err != nil {
 		return errors.Tag(err)
 	}
-	args = append(args, ttlMilliseconds(scaleDuration(ttl, 3)), encodePrefixIndexBitmap(0))
-	if s.knownDistributedClient() {
-		if err := validateSameRedisSlot(keys); err != nil {
-			return errors.Tag(err)
-		}
-	}
+	args := append(guardArgs(guards, 2), ttlMilliseconds(scaleDuration(ttl, 3)), encodePrefixIndexBitmap(0))
 	if _, err := prefixIndexPrepareScript.Run(ctx, s.client, keys, args...).Int64(); err != nil {
 		return errors.Tag(normalizeLockGuardError(err))
 	}
@@ -584,29 +577,26 @@ func (s *RedisStore) trustedPrefixIndexShards(ctx context.Context, indexKey stri
 		cmds = append(cmds, pipe.ZScore(ctx, prefixIndexShardKey(indexKey, shard), prefixIndexSentinel))
 	}
 	_, execErr := pipe.Exec(ctx)
+	// Pipeline 可能只上报首个 redis.Nil；后续命令有真实错误时必须阻止 SCAN 降级。
+	missing := -1
 	for index, cmd := range cmds {
 		if cmd.Err() == redis.Nil {
-			return nil, errors.Wrapf(ErrPrefixIndexUntrusted, "前缀索引活跃分片[%d]缺失", shards[index])
+			if missing < 0 {
+				missing = shards[index]
+			}
+			continue
 		}
 		if cmd.Err() != nil {
 			return nil, errors.Tag(cmd.Err())
 		}
 	}
+	if missing >= 0 && (execErr == nil || execErr == redis.Nil) {
+		return nil, errors.Wrapf(ErrPrefixIndexUntrusted, "前缀索引活跃分片[%d]缺失", missing)
+	}
 	if execErr != nil {
 		return nil, errors.Tag(execErr)
 	}
 	return shards, nil
-}
-
-// filterPrefixIndexSentinel 原地过滤哨兵，避免把完整性证据当作业务 key 删除。
-func filterPrefixIndexSentinel(keys []string) []string {
-	result := keys[:0]
-	for _, key := range keys {
-		if key != prefixIndexSentinel {
-			result = append(result, key)
-		}
-	}
-	return result
 }
 
 // deletePrefixIndexKeysGuarded 删除可信索引中 keep 以外的业务 key；keep 为 nil 时全部删除。
@@ -615,22 +605,15 @@ func (s *RedisStore) deletePrefixIndexKeysGuarded(ctx context.Context, indexKey 
 	if err != nil {
 		return 0, errors.Tag(err)
 	}
-	var deleted atomic.Int64
-	group, groupCtx := errgroup.WithContext(ctx)
-	group.SetLimit(prefixIndexShardConcurrency)
-	for _, shard := range shards {
-		shardKey := prefixIndexShardKey(indexKey, shard)
-		group.Go(func() error {
-			actual, err := s.deletePrefixIndexShardGuarded(groupCtx, shardKey, count, keep, guards)
-			deleted.Add(actual)
-			return errors.Tag(err)
-		})
+	deleted, err := runDeleteBatch(ctx, len(shards), prefixIndexShardConcurrency, func(ctx context.Context, i int) (int64, error) {
+		shardKey := prefixIndexShardKey(indexKey, shards[i])
+		return s.deletePrefixIndexShardGuarded(ctx, shardKey, count, keep, guards)
+	})
+	if err != nil {
+		return deleted, errors.Tag(err)
 	}
-	if err := group.Wait(); err != nil {
-		return deleted.Load(), errors.Tag(err)
-	}
-	// 遍历期间完整性证据可能失效，结束后再复核 manifest；Wait 后不能复用已取消的 groupCtx。
-	return deleted.Load(), errors.Tag(s.requirePrefixIndexManifest(ctx, indexKey))
+	// 遍历期间完整性证据可能失效，结束后用原请求上下文再复核 manifest。
+	return deleted, errors.Tag(s.requirePrefixIndexManifest(ctx, indexKey))
 }
 
 // deletePrefixIndexShardGuarded 按分片枚举并返回已确认删除的业务 key 数量。
@@ -645,13 +628,16 @@ func (s *RedisStore) deletePrefixIndexShardGuarded(ctx context.Context, shardKey
 		if err != nil {
 			return deleted, errors.Tag(err)
 		}
-		keys := make([]string, 0, len(values)/2)
+		// ZSCAN 按成员、分值成对返回，写位置始终落在已读区域。只按原始字节过滤哨兵和保留项。
+		keys := values[:0]
 		for index := 0; index+1 < len(values); index += 2 {
-			keys = append(keys, values[index])
-		}
-		keys = filterPrefixIndexSentinel(keys)
-		if keep != nil {
-			keys = filterStaleKeys(keys, keep)
+			key := values[index]
+			if key == prefixIndexSentinel {
+				continue
+			}
+			if _, retained := keep[key]; !retained {
+				keys = append(keys, key)
+			}
 		}
 		// 只删除业务 key，保留登记交给时间剪枝，避免旧 owner 清掉新 owner 的成员。
 		for start := 0; start < len(keys); start += s.unlinkChunkSize {
@@ -685,10 +671,16 @@ func (s *RedisStore) requirePrefixIndexSentinel(ctx context.Context, shardKey st
 	return nil
 }
 
-// deletePatternsExceptGuarded 删除匹配模式且不在 keep 中的 key；keep 为 nil 时全部删除。
+// deletePatternsExceptGuarded 遍历入口已清理的模式，删除不在 keep 中的匹配项。
 func (s *RedisStore) deletePatternsExceptGuarded(ctx context.Context, patterns []string, count int64, keep map[string]struct{}, guards []LockGuard) (int64, error) {
+	scope, _ := ctx.Value(scanNamespaceKey{}).(scanNamespace)
 	var deleted int64
-	for _, pattern := range uniqueSortedKeys(cleanRedisKeys(patterns)) {
+	for _, pattern := range patterns {
+		// 每个模式只核对一次。相同上下文中的其它模式不继承 Manager 的元信息过滤规则。
+		var prefix string
+		if slices.Contains(scope.patterns, pattern) {
+			prefix = scope.prefix
+		}
 		for {
 			// Cluster master 回调可能并发，两个计数都只在全部回调返回后读取。
 			var passDeleted atomic.Int64
@@ -700,7 +692,7 @@ func (s *RedisStore) deletePatternsExceptGuarded(ctx context.Context, patterns [
 					if err != nil {
 						return errors.Tag(err)
 					}
-					keys = filterStaleKeys(keys, keep)
+					keys = filterStaleKeys(keys, keep, prefix)
 					candidates.Add(int64(len(keys)))
 					for start := 0; start < len(keys); start += s.unlinkChunkSize {
 						end := min(start+s.unlinkChunkSize, len(keys))
@@ -758,9 +750,13 @@ func isClusterDisabledError(err error) bool {
 }
 
 // filterStaleKeys 按原始物理 key 比较快照；不能裁剪空白，也不对 SCAN 结果套用索引哨兵规则。
-func filterStaleKeys(keys []string, keep map[string]struct{}) []string {
+func filterStaleKeys(keys []string, keep map[string]struct{}, prefix string) []string {
 	result := keys[:0]
 	for _, key := range keys {
+		// 只对 Manager 生成的模式核对归属。直接调用 Store 的自定义 glob 保留原语义。
+		if prefix != "" && foreignMetadata(key, prefix) {
+			continue
+		}
 		if _, ok := keep[key]; !ok {
 			result = append(result, key)
 		}
@@ -777,28 +773,15 @@ func (s *RedisStore) commitPrefixIndex(ctx context.Context, indexKey string, ttl
 	if len(guards) == 0 {
 		return errors.Errorf("前缀索引提交缺少锁guard")
 	}
-	activeKey := prefixIndexActiveKey(indexKey)
-	keys := make([]string, 0, len(guards)+2)
-	args := make([]any, 0, len(guards)+4)
-	args = append(args, len(guards))
-	for _, guard := range guards {
-		keys = append(keys, guard.Key)
-		args = append(args, guard.Owner)
-	}
-	keys = append(keys, activeKey, indexKey)
-	if err := rejectGuardKeyOverlap(guards, activeKey, indexKey); err != nil {
+	keys := append(guardKeys(guards, 2), prefixIndexActiveKey(indexKey), indexKey)
+	if err := s.validateGuardedKeys(keys, len(guards)); err != nil {
 		return errors.Tag(err)
 	}
-	args = append(args,
+	args := append(guardArgs(guards, 3),
 		ttlMilliseconds(scaleDuration(ttl, 3)),
 		ttlMilliseconds(scaleDuration(ttl, 2)),
 		prefixIndexManifestValue,
 	)
-	if s.knownDistributedClient() {
-		if err := validateSameRedisSlot(keys); err != nil {
-			return errors.Tag(err)
-		}
-	}
 	committed, err := prefixIndexCommitScript.Run(ctx, s.client, keys, args...).Int()
 	if err != nil {
 		return errors.Tag(normalizeLockGuardError(err))

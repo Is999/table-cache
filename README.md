@@ -1,6 +1,10 @@
 # tablecache
 
-`tablecache` 是一个框架无关的 Redis 表数据缓存管理库。它把缓存目标声明、读穿回源、批量写入、刷新锁、TTL 抖动、空值占位、前缀删除和管理页响应结构收口到一套稳定组件里，适合管理后台、定时预热任务和业务读取链路共同复用。
+`tablecache` 是一个不依赖特定框架的 Go 库，用 Redis 缓存表数据。注册缓存目标和回源函数后，业务请求可以按需加载数据，定时任务可以批量预热，管理后台可以刷新或删除缓存。三种入口共用同一套 key、过期策略和刷新锁。
+
+- **首次接入**　[安装](#安装) · [快速开始](#快速开始) · [核心概念](#核心概念) · [API 选择](#api-选择)
+- **生产使用**　[并发与一致性](#并发与一致性) · [Redis 配置建议](#redis-配置建议) · [生产配置](#生产配置) · [上线检查](#上线检查)
+- **运维与维护**　[指标](#指标) · [日志](#日志) · [管理后台接入](#管理后台接入) · [源码阅读与维护](#源码阅读与维护) · [测试](#测试) · [性能基准](#性能基准)
 
 ## 特性概览
 
@@ -31,7 +35,20 @@ go get github.com/Is999/table-cache
 
 ## 快速开始
 
-下面示例展示一个用户资料缓存：key 前缀为 `a:`，业务 key 为 `a:user:1`。
+### 运行示例
+
+在本仓库根目录运行 [Go 示例](example_test.go)。读穿示例使用进程内的 miniredis，无需另外部署 Redis。
+
+```bash
+go test -run '^Example' -count=1 .
+```
+
+- `ExampleManager_LoadThrough` 连续读取 `tc:greeting` 两次。第一次从数据源加载并写回，第二次直接命中。两次最终状态都是 `hit`，只有第一次的 `Refreshed` 为 `true`。
+- `ExampleBuildLoadThroughBatchAdminResponse` 展示批量读取部分失败时的响应。命中空值占位的项返回 `ok` 和 `empty`，目标未注册的项返回 `target_not_found`。
+
+### 接入用户资料缓存
+
+下面的片段需要调用方提供 Redis 客户端和实现了 `UserModel` 的数据源。注册时用逻辑前缀 `user:`，配置项目前缀 `a:` 后，读穿和刷新传入实际 key `a:user:1`。
 
 ```go
 package cache
@@ -110,7 +127,7 @@ func NewUserCache(client redis.UniversalClient, model UserModel) (*tablecache.Ma
 }
 ```
 
-业务读取：
+启动时调用 `NewUserCache` 并检查返回的错误。业务请求复用创建好的 `manager`，传入自己的 `ctx`。最后一个参数传 `nil` 沿用注册的 Loader，只有命中时才读取 `user` 的内容。
 
 ```go
 var user User
@@ -192,31 +209,50 @@ _ = response
 
 当多个请求同时读取一个不存在的缓存：
 
-1. 所有请求先查缓存。
-2. 同一进程内相同 key 通过 `singleflight` 合并。
-3. 多实例通过 Lua 原子竞争重建锁并观察 owner，只有持锁方执行 Loader。
-4. 未抢到锁的请求等待同一语义范围的短结果 marker；拿锁方还会二次检查缓存和刷新 generation，关闭快速 owner 窗口。
-5. Loader 查无数据时可写空值占位，避免热点空数据持续穿透数据库。
+1. 所有请求先查缓存。原生 RedisStore 读取整个集合未命中且允许负缓存时，在一次管道中查询负缓存和真实空集合标记。负缓存优先。字段读取仍需检查对应的字段占位。
+2. 同一进程内按物理 key、刷新来源和字段范围合并可共享的请求。采样完成代际的整键和字段请求还须在初读时看到同一个 owner，或都未看到标记。单次覆盖 Loader、超时、占位策略或取消策略的调用独立执行。
+3. 多实例通过 Lua 原子竞争重建锁并观察 owner。原生 RedisStore 在显式刷新和预热拿锁时一并清理同一范围的旧完成标记。竞争失败时只有同一范围的完成标记与当前非空 owner 匹配才直接复用，否则仍按原等待策略轮询。若抢锁往返耗时距实际租约到期不足或等于 1 毫秒，回源前仍需通过带锁清理复核 owner。读穿先在锁内核对初读代际，装饰器和自定义 Store 沿用公开提交入口。
+4. 未抢到锁的请求只接受同一语义、同一 owner 的完成标记。已采样的请求还会排除初读时就存在的代际，即使原 owner 尚未放锁。业务值或占位到期后，旧完成标记不能阻止下一次回源。关闭空值占位的共享读穿和前缀根的共享读穿会在拿锁后比较初读时采样的 generation，以复用两次检查之间完成的空结果。未复用时在锁内复查缓存。
+5. Loader 返回空切片且无错误，或所有错误分支都匹配 `ErrNotFound` 时，可写空值占位。若同时返回独立错误，例如 `errors.Join(ErrNotFound, context.DeadlineExceeded)`，刷新失败，保留原快照。
 6. 长 Loader 会自动续期锁；锁续期和 Go 侧预检只用于尽早发现失锁，不是最终正确性边界。
 
 请求型读穿、显式刷新和 `RefreshAll` 的本地 flight 与分布式结果 marker 相互隔离，不能用 scheduled 空结果替代请求型空值语义。未使用单次 Loader、超时、marker 或 context policy 覆盖时，即使 `AllowEmptyMarker=false`，一次成功但为空的默认读穿也会发布短完成 generation，只合并已经进入同一轮的 waiter，不会把后续新请求变成持久负缓存。带单次覆盖的调用无法证明跨实例语义相同，不共享 generation；热点空值仍应开启 `AllowEmptyMarker`。`LookupResult.Refreshed` 表示本次 miss 参与了执行、等待或复用刷新结果，不等同于“当前 goroutine 一定执行了 Loader”。
 
-拿锁后二次检查复用缓存或已完成 generation 时，附属完成标记也须在前缀提交锁内登记。取得该锁后重新检查缓存或原 generation；依据已被删除时不发布标记，删除后到来的等待者仍须重新回源。抢锁、复核与发布共用独立的 500ms 预算；失败只记录 `rebuild_result_write_failed`，保留原调用的最终回读，不绕过锁发布标记。固定 key 的刷新锁已排除同 key 删除，无需额外复核；Loader 仍在提交锁外执行。
+**本地合并的结束时点**。读穿在写入请求键的业务值、真实空集合或空值占位前停止接收新等待者，防止后到者复用已经过期的数据。关闭空值占位或读取前缀根时，RedisStore 在发布正向完成标记的脚本中还会检查值或空集合标记是否仍存在。仅实现公开 Store 契约的后端会省略这类正向完成标记，等待者取得锁后复查缓存。没有写入请求键的空回源、不含根值的快照及主动刷新最迟在放锁前停止合并。已加入的调用仍可收到结果。
+
+等待其它实例刷新时，本地请求没有持锁。已采样的读穿发起者看到匹配的新代际后直接回读。未采样的读穿还须确认业务值或占位仍可读；若已经过期，则等待放锁后重新竞争，避免旧完成标记延长负缓存的有效期。本地读穿等待者先按各自的初读记录复查。如果完成代际已更新，或当前能读到业务值、空值占位或空集合，等待者直接回读，不为这次复查抢锁或发布新标记。若删除使复用依据失效，等待者最多再合并一轮。内部复查不计入命中和未命中指标。
+
+显式刷新和 `RefreshAll` 没有初读记录。等待其它实例时，以本进程最后一次确认该 owner 持锁的查询开始时间为界。更晚加入的请求会重新参与竞争，避免删除后仍接受旧的完成标记。这个判断只比较本进程的单调时钟，即使期间没有删除，也可能多执行一次回源。
+
+默认显式刷新和预热在首次轮询后，以及后续常规轮询发现换锁时，增加两次定时复查。第一次在 5 毫秒后，第二次在原退避间隔的三分之一处，最早为 20 毫秒。首次退避中若有新的本地同组请求加入，最多额外读取一次锁，用于确认加入时远端仍持锁。该读取不消费完成标记，不重置定时器。拿不到证据的请求仍按原时点判断是否重新竞争。网络和调度时间计入实际耗时。原生 RedisStore 在一次管道往返中依次读取锁与完成标记，分别检查两条命令的结果。管道不提供事务隔离。显式 `WithWait` 仍按指定的固定间隔和次数检查，不触发加入补查。
+
+默认显式刷新和预热确认锁已释放、又没有匹配的完成标记时，每轮刷新最多立即重试一次抢锁。后续竞争继续退避。读穿和显式 `WithWait` 保持原等待间隔。持续换锁时若指定次数内始终未观察到可复用的完成结果且锁仍被占用，调用会返回 `ErrWaitRebuildTimeout`。
+
+**取消与重试**。等待者取消只结束自己的等待。如果发起方的取消中止了共享刷新，包括中断提交前的锁归属检查，仍在等待的请求可以重新竞争。上游取消即使携带 `ErrRefreshLockLost` 也不代表本轮续期失败。实际失锁仍会阻止提交。Loader 自身超时、数据源取消或存储出错会返回给等待者。随后发生的请求取消不会把已经确定的数据源失败变为重试。
+
+**复用已有结果**。拿锁后发现初读以来已有新代际时，保留原 owner 和剩余 TTL，避免后到的请求把复用误认为新一轮空回源。整键标记需要补登前缀索引时，在前缀提交锁内核实原 owner，确认后只写索引。复用业务值时仍可发布完成标记，前缀成员须先在提交锁内复查缓存，固定 key 的刷新锁已排除同 key 删除。
+
+复用依据已被删除时不发布标记，原请求继续最终回读。本地等待者按自己的初读记录复核，必要时再合并一轮。补登索引或发布标记的抢锁、复核与写入共用独立的 500ms 预算，失败只记录 `rebuild_result_write_failed`。Loader 仍在提交锁外执行。
+
+Hash 局部读穿按字段组合记录完成标记。`DeleteByKey` 不扫描全部字段组合，旧标记按 TTL 过期。删除后到达的请求即使读到这个标记，也不能把它当作新的空结果。 在支持前缀变更的目标下，删除成员时会一并撤销前缀根的三种整键完成标记，避免后到的全量刷新接受删除前的快照。
 
 `DeleteByKey` 与同 key 刷新共用刷新锁，失锁后的旧请求再由 Lua fencing 阻断写回，不额外维护重复的 key epoch。跨 key 的前缀全量刷新和前缀删除仍使用前缀提交锁及必要的 prefix/member epoch，避免旧单 key 刷新覆盖新全量结果，或旧全量快照复活已删除成员。刷新起始会在短提交锁内确保代际非空；提交时代际缺失、被淘汰或变化都按失效处理，不能把“首次为空”和“删除后被淘汰为空”误判成相等。
+
+原生 RedisStore 删除固定目标时，在一个 Lua 脚本内核对 owner，再用一条 `UNLINK` 同时移除业务键、占位、三种整键完成标记和锁。删除成功后，下一次读穿可以立即竞争。若提交响应丢失，调用可能报错，即使删除已生效。旧 owner 重放无法删除新持有者的值或锁。前缀目标和自定义 Store 仍在提交后单独放锁。
 
 所有 Manager 可见的业务写入、删除、marker 切换和 ready 状态提交都会携带当前刷新锁或前缀锁的 `LockGuard`。RedisStore 在每批真实 Redis 写删所用的 Lua 内先校验 `LockGuard.Key` 对应的值仍等于 `LockGuard.Owner`，并在同一个原子执行边界内完成该批变更；任一 guard 不匹配时整批不落数据。索引新成员可以在业务写入前先登记，因为它只会把索引扩大为安全超集，不会让删除漏掉已可见数据。前缀全量操作可能分成多批，它保证的是“每一批都在仍持锁时提交”，不是把整个快照伪装成单个超大事务。自定义 Store 也必须提供等价的原子 guard 语义，不能只在 Go 中先 `GET` 再写删。
 
 ### 回源并发边界
 
 - Loader 默认超时为 30 秒，可用 `WithLoaderTimeout` 或 `Target.LoaderTimeout` 调整；`0` 表示沿用上级默认值，负数或超过 24 小时会在启动期返回 `ErrInvalidConfig`。
-- Loader 超时包围槽位等待和 Loader 本身。主刷新路径的锁等待、代际采样和业务提交受单轮预算约束；完成标记发布与释放锁各自使用独立的 500ms 预算。
+- Loader 超时包围槽位等待和 Loader 本身。主刷新路径的锁等待、代际采样和业务提交受单轮预算约束。完成标记发布与独立放锁各有 500ms 预算。原生 RedisStore 在单次放锁返回 `context.DeadlineExceeded` 且独立预算仍有剩余时，使用同一截止时间和 owner 再试一次。释放失败时保留已提交结果，等待原租约到期或新持有者释放锁。配置日志后，`lock_release_failed` 事件的 `reason` 可区分 `timeout`、`store_error` 和 `owner_mismatch`。
+- 原生 RedisStore 整键读穿固定键时，若已写入条目并结束本地合并，则在发布完成标记的脚本内放锁。未确认脚本成功时仍按 owner 独立放锁。主动刷新和预热在发布期间继续接收本地等待者，结束合并后再放锁。
 - 存活 waiter 因其它调用方取消而重新加入 flight 时会开始新一轮预算；遵从调用方取消时，整个调用的等待上限仍应由调用方 deadline 约束。`RebuildContextIgnoreCancel` 会移除调用方取消与期限，但每轮刷新和最终回读仍保留内部期限。
 - Loader 返回时再次检查其上下文：已超时或取消的成功结果、`ErrNotFound` 均不得写回或清除旧缓存；处理回源结果时，刷新上下文已失效则优先取消或失锁原因，否则保留其它回源错误。
 - Loader 及其 DB/RPC 调用必须透传并响应 `ctx`；Go context 不能强制终止忽略取消信号的业务函数，违反该约定仍会长期占用 goroutine 和刷新锁。
 - 刷新锁 TTL 至少 30ms，显式续期间隔至少 10ms；显式等待步长至少 1ms、最多 100000 次且总窗口不超过 24 小时。
 - 单个 Manager 默认最多同时执行 32 个 Loader，可用 `WithLoaderConcurrency` 调整；Loader、批量刷新和批量读穿并发硬上限均为 256，并按实际任务数分配并发槽。
-- 批量 API 复用至多配置并发数的 worker，完成一项后继续领取下一项；结果仍按输入顺序返回，单项失败不丢弃后续条目，取消策略仍由每项刷新决定。Loader 取得并发槽后再次检查上下文，已取消或超时的任务不会继续启动回源。
+- 批量 API 复用至多配置并发数的 worker，结果按输入顺序返回。应用每项取消策略后，已取消的刷新直接返回该项错误，不再启动后台刷新。选择 `RebuildContextIgnoreCancel` 的条目仍继续处理。Loader 取得并发槽后会再次检查上下文。
 - 该上限是单进程、单 Manager 的数据源保护边界；多实例部署仍应结合数据库/RPC 容量设置每实例值。
 - 只有真实允许跨 key 前缀操作的目标，Loader 有效超时才必须不超过前缀代际 TTL 的一半；固定 key 和 Cluster 无 tag 的逐 key 路径不使用 prefix epoch，不受这项无关限制。
 
@@ -224,7 +260,7 @@ _ = response
 
 `LoadThroughOptions.Fields` 只允许用于 `TypeHash`，并要求 Store 同时实现 `CollectionPageStore` 和 `HashFieldsStore`；开启字段级空值占位时还要实现 `FieldsEmptyStore`：
 
-- HMGET 缺少任一请求字段时按 miss 处理，不把半份结果当成 hit。
+- 字段名会去除首尾空白、排序并去重，没有有效字段时按整键处理。HMGET 的返回字段必须与请求集合相同。自定义 Store 即使返回相同数量的其它字段，也按 miss 处理。
 - Loader 必须返回同一个 Hash key、恰好一条 Entry，并完整覆盖请求字段；返回额外字段或缺字段都会失败。
 - 局部刷新强制增量写入，显式 `Overwrite=true` 会返回 `ErrPartialHashUnsupported`，避免误删未请求字段。
 - Loader 返回不存在时始终通过同槽 Lua 原子删除本次请求字段；开启空值占位时再登记字段组合空值，关闭时同时清除该 Hash 的全部历史 fields registry。整 key 空刷新也会清除全部历史 registry。
@@ -240,6 +276,14 @@ _ = response
 前缀目标执行全量刷新时，Manager 要求 Store 实现 `PrefixReplaceStore`。实现必须先校验并写入新快照，再删除不在 `KeepKeys` 中的旧 key；失败时可以暂时保留冗余旧数据，但不能先清空旧前缀。自定义 Store 未实现该接口时会返回 `ErrPrefixReplaceUnsupported`，不会破坏性降级。
 
 `DeleteByPrefix` 只有在可信索引可用，或 Store 实现 `GuardedPatternStore` 时才能执行；缺少带锁 SCAN 能力会返回专用的 `ErrPrefixDeleteUnsupported`，不会复用全量替换错误或执行无 guard 删除。
+
+可信索引失去分片时，先检查同批其它 Redis 命令。若同时出现 `WRONGTYPE` 等执行错误，调用方会收到该错误，系统不会据此改走 SCAN。索引删除最多并行处理 8 个分片，遇错取消后续调度，已发出的写删仍可能生效。
+
+需要 SCAN 时，固定 hash tag 前缀使用 6 个匹配模式，覆盖业务 key 和五类元信息。单节点普通前缀使用 11 个模式，同时清理 `tc:items:42` 和 `tc:items:{42}` 对应的两种元信息布局。每个模式可能多轮遍历，直到整轮没有待删项。可信索引正常工作时不增加 SCAN。若旧版普通前缀曾混用这两种布局，并且已有未登记的历史占位，可在维护窗口按[前缀索引维护](#前缀索引维护)对该目标重新对账。
+
+普通前缀的扫描还要区分两种外观相似的 key。例如 `tcm:empty:{tc:items:42}` 属于 `tc:items:`，而 `tcm:empty:{tc:items:42}:value` 可能来自另一个使用 `{tc:items:42}:` 的 Manager。内置 RedisStore 只对本次 Manager 生成的歧义模式核对命名空间。包装 Store 时，请将原请求的 context 传给 `DeletePatternGuarded` 和 `ReplacePrefix`。自行实现扫描的 Store 需自行保证命名空间隔离。
+
+直接调用 RedisStore 的通用模式删除时，模式首尾空白会被去除。要匹配以空格结尾的 key，可以使用 `user:*[ ]`。SCAN 返回的实际 key 会保留原始字节。
 
 SCAN 返回的是 Redis 中实际存在的 key，删除、保留集合比较和同槽校验都按原始字节处理。例如扫描到 `user:1 ` 时只能删除这一项，不能去掉末尾空格后删除 `user:1`。公开 `ApplyMutation.DeleteKeys` 等入参仍按各自入口规则清理空白；这些输入规则不适用于 Redis 返回的物理 key。
 
@@ -359,7 +403,9 @@ manager, err := tablecache.NewManager(
 
 `DeleteByKey` 和 `DeleteByPrefix` 成功后会删除真实业务状态，但保留索引成员、manifest 与 ready 证据；后续删除仍可继续走索引快路径，不会因为一次在线清理强制退化为全节点 SCAN。
 
-索引的 manifest、ready 和完整性证据只用于证明这个 superset 可以安全作为删除候选集。重建过程的位图初始化、历史哨兵恢复、权威成员写入和 manifest 提交都受当前锁 owner 栅栏保护；首次成功且拓扑允许的前缀全量刷新会完成旧数据对账后建立 ready。证据缺失或不可信时立即撤销 ready，并按 `WithScanFallback` 选择 SCAN 或显式报错。Cluster 普通无固定 hash tag 仍直接 fail-fast，不能借索引或 SCAN 绕过拓扑边界；Ring 在 Store 校验期已整体拒绝。索引的内部拆分方式属于实现细节，不构成跨 slot 全量写删能力。
+索引的 manifest、ready 和完整性证据只用于证明这个 superset 可以安全作为删除候选集。重建时，位图初始化、历史哨兵恢复、权威成员写入和 manifest 提交都要校验当前锁 owner。首次成功且拓扑允许的前缀全量刷新会完成旧数据对账后建立 ready。
+
+`DeleteByPrefix` 发现 manifest 缺失或收到 `ErrPrefixIndexUntrusted` 时会撤销 ready，并按 `WithScanFallback` 选择 SCAN 或显式报错。批量检查哨兵时若同时出现分片缺失与 Redis 命令错误，则返回命令错误，保留 ready，下一次仍需重新验证。Cluster 普通无固定 hash tag 仍直接 fail-fast，不能借索引或 SCAN 绕过拓扑边界。Ring 在 Store 校验期已整体拒绝。
 
 Manager 的 ready 使用独立角色前缀 `tcm:pidx_ready:`，后接完整业务前缀并保留 hash tag；manifest 仍使用 `tcm:pidx:`。旧 `tcm:pidx:ready:` 可能与另一个合法 `ready:` 命名空间的 manifest 相撞，导致跨目标恢复已撤销的 ready，并在删除返回成功后遗留数据。
 
@@ -374,6 +420,8 @@ Manager 的 ready 使用独立角色前缀 `tcm:pidx_ready:`，后接完整业�
 直接调用 `RedisStore.ApplyMutation` 时，有效 `AddIndex` 必须携带与同索引 `ReplacePrefix`、`DeletePrefixIndexKeys` 共用的提交锁 guard。锁须覆盖整个调用，每次临界区独占 owner，不得让并发请求复用 owner；RedisStore 校验锁值，调用方负责选择一致的锁域，Manager 已统一处理。该约束防止登记中途位图过期且被全量重建后，迟到业务写入未进入新位图。
 
 这是底层输入契约收紧：有效索引登记缺少 guard 时，在 Redis I/O 前返回 `ErrInvalidConfig`。空 `IndexKey` 或清理后无成员仍忽略本项；索引 TTL 小于 1ms 仍优先返回原 TTL 错误。不带 `AddIndex` 的无锁批量写保持原样；原先无锁多 Entry 且带索引的调用，须改为持共同锁逐条提交或使用 Manager。带 guard 的多项登记中，后续失败仍可能保留前项的冗余索引，不承诺整批事务回滚。
+
+启用索引后，`ReplacePrefix.KeepKeys` 和 `AddIndex.Keys` 中的成员后续也会作为带锁删除的目标。成员不得与本次锁键重名，在 Cluster 上还须与锁使用同一哈希标签。RedisStore 在首次写入前校验这些约束，避免登记成功后才发现成员无法删除。旧索引若曾由直接调用方写入非法成员，应先核对键归属和锁域，再用权威快照重建。
 
 索引内部使用精确字节串 `"\x00tcm:pidx"` 作为哨兵（首字节为 NUL）。`AddIndex.Keys`，以及启用索引的 `ReplacePrefix.Entries`/`KeepKeys`，在清理两端空白后不能使用这个精确成员；RedisStore 在任何业务或索引写入前返回 `ErrInvalidConfig`，整批登记不会先写入前项。空操作、TTL 和 guard 的原校验顺序保留。其它含 NUL 的 key、无索引业务写入及 SCAN 清理仍受支持。旧实现曾接受该成员，但它与哨兵共用一个 ZSet 成员，无法可靠登记和删除；该限制用于防止成功返回后静默漏删，不改变现有 key 或 Lua 布局。
 
@@ -470,7 +518,7 @@ Redis key 可以包含非 UTF-8 字节；这类目标若需要指标，应显式
 | `prefix_delete_total` / `prefix_delete_keys_total` | 前缀清理完成次数及实际删除 key 数，包含全量刷新对账；成功降级时合计索引与 SCAN 删除量。已不存在的 key、未完成清理的部分删除量不计；后续刷新失败不撤回已上报计数。 |
 | `lookup_state_total` | 每次逻辑读取只记录一个最终状态：hit、miss、empty；miss 后回源成功不会再同时计一次 miss。 |
 | `lookup_refresh_triggered_total` | miss 后参与刷新流程的调用数，包含等待和复用其它请求结果，不能作为 Loader 执行次数。 |
-| `scan_fallback_total` | 实际执行前缀降级扫描的次数；被 `WithScanFallback(false)` 拒绝时不计数。 |
+| `scan_fallback_total` | 每次实际调用 Store 执行前缀降级扫描时按前缀计一次。禁用降级、缺少能力或首个模式调度前已取消时不计数。 |
 
 ## 日志
 
@@ -518,20 +566,25 @@ HTTP JSON 不输出 `error` 字段，调用方只按稳定的 `code` 分支并�
 
 ## 源码阅读与维护
 
-先读公开数据契约，再从实际调用入口追到 Store 和 Lua；字段名相似的完成标记、负缓存和索引证据承担不同职责。
+先看[包文档](doc.go)和[可运行示例](example_test.go)。以一次读穿为例，从 `Manager.LoadThrough` 跟到初读、未命中时的刷新和最终回读。检查并发问题时，区分用于复用刷新结果的完成标记、表示源数据不存在的空值占位，以及前缀删除依赖的索引。
 
 | 阅读入口 | 重点 |
 | --- | --- |
-| [types.go](types.go)、[store.go](store.go) | Target/Entry 的输入范围、结果所有权，以及 Store 的原子提交和可选能力契约。 |
-| [manager.go](manager.go) | `GetOrRefresh`、刷新和删除主链；进程内 flight、单轮预算、分布式锁、完成标记与最终回读。 |
-| [manager_config.go](manager_config.go)、[manager_concurrency.go](manager_concurrency.go) | 配置零值与上限、Loader 排队及执行预算、取消后的结果处理。 |
-| [manager_state.go](manager_state.go)、[manager_fields.go](manager_fields.go) | Loader 结果预检、空集合与负缓存切换、局部 Hash 字段完整性及回源前代际采样。 |
-| [redis_store.go](redis_store.go)、[redis_guard.go](redis_guard.go) | 写前编码、批次和重试；公开输入清理与 Redis 原始物理 key 的边界。 |
-| [redis_prefix_index.go](redis_prefix_index.go)、[redis_scripts](redis_scripts) | 索引可信证据、SCAN 对账顺序；Lua 内最终 owner 校验和每批实际副作用。 |
-| [admin_response.go](admin_response.go)、[refresh_response.go](refresh_response.go)、[prometheus_metrics.go](prometheus_metrics.go) | 逐项成功与命中状态的区别、响应脱敏，以及指标标签和计数口径。 |
-| [example/admin_integration](example/admin_integration) | 从配置、客户端初始化到 HTTP 调用的完整示范；服务负责关闭客户端。 |
+| [types.go](types.go)、[store.go](store.go) | `Target` 和 `Entry` 的输入范围、结果所有权、Store 的原子提交和可选能力。 |
+| [manager.go](manager.go)、[manager_config.go](manager_config.go) | 目标注册、固定 key 和前缀匹配、选项默认值与校验。 |
+| [manager_lookup.go](manager_lookup.go)、[manager_refresh.go](manager_refresh.go) | 只读与读穿的区别、进程内刷新合并、回源写回与最终回读。 |
+| [manager_concurrency.go](manager_concurrency.go)、[manager_lock.go](manager_lock.go) | 批量调度、Loader 排队与执行时限、取消处理、分布式锁续租和等待。 |
+| [manager_state.go](manager_state.go)、[manager_fields.go](manager_fields.go) | 回源结果预检、空集合与负缓存切换、局部 Hash 字段完整性。 |
+| [manager_prefix.go](manager_prefix.go)、[manager_epoch.go](manager_epoch.go)、[manager_keys.go](manager_keys.go) | 前缀删除与索引选择、代际校验、锁和完成标记等元信息 key 的格式。 |
+| [redis_store.go](redis_store.go)、[redis_guard.go](redis_guard.go) | 客户端与存储配置校验、物理 key 的同槽检查、锁操作和写入时的锁持有者检查。 |
+| [redis_read.go](redis_read.go)、[redis_write.go](redis_write.go) | 分页及全量读取、业务值与完成标记的联合读取、写前编码、写删批次和重试。 |
+| [redis_prefix_index.go](redis_prefix_index.go)、[redis_fields_empty.go](redis_fields_empty.go) | 前缀索引可信条件与 SCAN 对账顺序、Hash 局部字段的空值占位。 |
+| [redis_lua.go](redis_lua.go)、[redis_scripts](redis_scripts) | 脚本嵌入、Lua 内最终锁校验和每批实际写删范围。 |
+| [manager_observability.go](manager_observability.go)、[prometheus_metrics.go](prometheus_metrics.go) | 日志脱敏、指标标签和计数口径。 |
+| [admin_response.go](admin_response.go)、[refresh_response.go](refresh_response.go) | 逐项执行成功与缓存命中的区别、管理页结果码和错误脱敏。 |
+| [example/admin_integration](example/admin_integration) | 从配置、客户端初始化到 HTTP 调用的完整示范，由服务负责关闭客户端。 |
 
-修改分支时同时查看同模块的测试：Manager 测试核对回源次数和最终状态，Redis 测试核对真实值、TTL、owner 及部分失败。并发场景用实际操作屏障证明进入了目标交错，不以等待时长代替证据。每次项目复核的逐文件结论和命令记录在 [REVIEW.md](REVIEW.md)。
+修改逻辑时同时查看同模块的测试。Manager 测试核对回源次数和最终状态，Redis 测试核对实际值、TTL、锁持有者及部分失败。并发测试应在关键操作处设置同步点，确保触发预期的执行顺序。
 
 实现注释按一个逻辑点就近书写：校验原因贴校验分支，提交顺序贴写删步骤，重试或清理策略贴失败路径，一句话能说清就不展开段落。方法头保留调用契约，Lua 文件头保留参数与返回协议，不用一段总说明代替后续各步骤的原因。
 
@@ -572,8 +625,10 @@ go test -count=1 -run 'TestRedis(Single|Cluster)Integration' -v ./...
 ### 性能基准
 
 ```bash
+go test -run '^$' -bench '^BenchmarkNewManager$' -benchmem -benchtime=180ms -count=5 -cpu=10 .
 go test -run '^$' -bench 'Benchmark(ManagerLoadThroughBatchHit|ManagerIsFixedKey|BatchAdminResponse|NormalizeMapReflection)$' -benchmem -benchtime=300ms -count=5 .
 go test -run '^$' -bench 'Benchmark(ManagerLookupHit|NormalizePartialHashEntry|RedisWriteArgs|ValidateSameRedisSlot|EscapeRedisGlobLiteral|RedisPrefixIndexGroups)$' -benchmem -benchtime=300ms -count=5 .
+go test -run '^$' -bench 'Benchmark(ManagerPrefixLookup|RedisGuardedHashArgs|RedisGuardedDeleteArgs|PrefixReplaceKeepKeys)$' -benchmem -benchtime=300ms -count=5 .
 # 以下两组需要上面的真实 Redis 环境变量。
 go test -run '^$' -bench '^BenchmarkManagerRedisBatchHit$' -benchmem -benchtime=1s -count=5 .
 go test -run '^$' -bench '^BenchmarkRedisCollectionWrite$' -benchmem -benchtime=300ms -count=5 .
@@ -585,7 +640,7 @@ go test -run '^$' -bench '^BenchmarkRedisCollectionWrite$' -benchmem -benchtime=
 
 前后对比、环境和取舍见 [性能基准记录](BENCHMARKS.md)。
 
-本轮全部文件的检查内容、修改依据、验证范围及维护要求见 [逐文件语义审查账本](REVIEW.md)。
+各文件的检查内容、修改依据、验证命令及维护要求见[代码审查记录](REVIEW.md)。
 
 ## 上线检查
 

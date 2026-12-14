@@ -56,6 +56,35 @@ func BenchmarkRedisPrefixIndexGroups(b *testing.B) {
 	}
 }
 
+// BenchmarkPrefixReplaceKeepKeys 对比 Manager 同名快照与 Store 额外保留标记的合并成本。
+func BenchmarkPrefixReplaceKeepKeys(b *testing.B) {
+	for _, size := range []int{1000, 10000} {
+		entries := make([]Entry, size)
+		keys := make([]string, size)
+		for i := range entries {
+			keys[i] = fmt.Sprintf("tc:rows:%08d", i)
+			entries[i].Key = keys[i]
+		}
+		for _, test := range []struct {
+			name string
+			keys []string
+			want int
+		}{
+			{"same", keys, size},
+			{"extra", append(keys, "tc:marker"), size + 1},
+		} {
+			b.Run(fmt.Sprintf("rows=%d/%s", size, test.name), func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					if n := len(prefixReplaceKeepKeys(entries, test.keys)); n != test.want {
+						b.Fatalf("keep key count = %d, want %d", n, test.want)
+					}
+				}
+			})
+		}
+	}
+}
+
 // BenchmarkCleanLockGuards 衡量固定 key 单锁与前缀双锁的清理开销。
 func BenchmarkCleanLockGuards(b *testing.B) {
 	guards := []LockGuard{

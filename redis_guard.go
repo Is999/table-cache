@@ -2,7 +2,6 @@ package tablecache
 
 import (
 	"context"
-	"maps"
 	"slices"
 	"strings"
 
@@ -20,33 +19,37 @@ const (
 // guardedMutationScript 在同一 Lua 边界内校验锁 owner 并执行真实写删。
 var guardedMutationScript = redis.NewScript(guardedMutationLua)
 
-// cleanLockGuards 在不修改输入的前提下，拒绝同一锁 key 携带不同 owner。
+// cleanLockGuards 按 key 排序去重并拒绝冲突 owner。结果可能复用输入切片，调用方只读。
 func cleanLockGuards(guards []LockGuard) ([]LockGuard, error) {
 	if len(guards) == 0 {
 		return nil, nil
 	}
-	if len(guards) == 1 {
-		key := strings.TrimSpace(guards[0].Key)
-		owner := strings.TrimSpace(guards[0].Owner)
-		if key == "" || owner == "" {
-			return nil, errors.Errorf("缓存提交锁guard不能为空")
-		}
-		// 已规范的单锁无需复制，后续提交只读取该切片。
-		if key == guards[0].Key && owner == guards[0].Owner {
-			return guards, nil
-		}
-		return []LockGuard{{Key: key, Owner: owner}}, nil
-	}
-	result := make([]LockGuard, len(guards))
-	for index, guard := range guards {
+	var result []LockGuard
+	for i, guard := range guards {
 		key := strings.TrimSpace(guard.Key)
 		owner := strings.TrimSpace(guard.Owner)
 		if key == "" || owner == "" {
 			return nil, errors.Errorf("缓存提交锁guard不能为空")
 		}
-		result[index] = LockGuard{Key: key, Owner: owner}
+		// 已规范且严格递增的锁列表可只读复用，首次发现空白、乱序或重复时才复制前段。
+		if result == nil {
+			if len(key) == len(guard.Key) && len(owner) == len(guard.Owner) && (i == 0 || guards[i-1].Key < key) {
+				continue
+			}
+			result = make([]LockGuard, len(guards))
+			copy(result, guards[:i])
+		}
+		result[i] = LockGuard{Key: key, Owner: owner}
 	}
-	// 同 key 相邻后才能去重并识别冲突 owner。
+	if result == nil {
+		return guards, nil
+	}
+	// 前缀写入可能按相反顺序传入两把不同的锁，交换后就已完成排序和去重。
+	if len(result) == 2 && result[0].Key > result[1].Key {
+		result[0], result[1] = result[1], result[0]
+		return result, nil
+	}
+	// 所有非空检查先于 owner 冲突检查。只排序自有副本，使同 key 相邻。
 	slices.SortFunc(result, func(left, right LockGuard) int {
 		return strings.Compare(left.Key, right.Key)
 	})
@@ -64,26 +67,51 @@ func cleanLockGuards(guards []LockGuard) ([]LockGuard, error) {
 	return result[:write], nil
 }
 
-// rejectGuardKeyOverlap 拒绝数据变更覆盖本次提交锁。
-func rejectGuardKeyOverlap(guards []LockGuard, keys ...string) error {
-	for _, key := range keys {
-		for _, guard := range guards {
-			// 枚举出的尾空白别名是另一物理 key，不能裁剪后误判成锁。
-			if key == guard.Key {
-				return errors.Errorf("缓存变更key不能与锁guard重叠")
-			}
+// guardKeys 按已归一化的锁顺序构造 Lua KEYS 前段，预留业务和元信息 key 的位置。
+func guardKeys(guards []LockGuard, extra int) []string {
+	keys := make([]string, len(guards), len(guards)+extra)
+	for i, guard := range guards {
+		keys[i] = guard.Key
+	}
+	return keys
+}
+
+// guardArgs 生成与 KEYS 一一对应的锁数量和 owner，业务参数由各脚本按自身协议追加。
+func guardArgs(guards []LockGuard, extra int) []any {
+	args := make([]any, len(guards)+1, len(guards)+1+extra)
+	args[0] = len(guards)
+	for i, guard := range guards {
+		args[i+1] = guard.Owner
+	}
+	return args
+}
+
+// validateGuardedKeys 按 Lua 的 KEYS 布局排除锁与数据重名，分布式拓扑还要求整条命令同槽。
+func (s *RedisStore) validateGuardedKeys(keys []string, guardCount int) error {
+	// SCAN 返回的是物理 key，尾部空白属于锁和槽位比较的输入。
+	for _, key := range keys[guardCount:] {
+		if slices.Contains(keys[:guardCount], key) {
+			return errors.Errorf("缓存变更key不能与锁guard重叠")
 		}
+	}
+	if s.knownDistributedClient() {
+		return validateSameRedisSlot(keys)
 	}
 	return nil
 }
 
-// guardedMutationArgs 接收已清理的 guard 和已编码条目；KEYS 先放锁，ARGV 以锁数量和 owner 开头。
-func guardedMutationArgs(guards []LockGuard, entry *preparedEntry) ([]string, []any) {
+// guardedMutationArgs 将锁和写入条目放在 KEYS 前段，为调用方追加 deleteCount 个待删 key 预留容量。
+// ARGV 以锁数量和 owner 开头，与 KEYS 的锁顺序一致。
+func guardedMutationArgs(guards []LockGuard, entry *preparedEntry, deleteCount int) ([]string, []any) {
 	// 计数单位是 Lua 标量参数，Hash/ZSet 每个字段或成员占两个参数。
 	valueCount := 0
-	keyCount := len(guards)
+	keyCount := deleteCount
+	argCount := 5
 	if entry != nil {
 		keyCount++
+		if entry.lockTTL > 0 {
+			argCount++
+		}
 		switch entry.typ {
 		case TypeString:
 			valueCount = 1
@@ -98,13 +126,8 @@ func guardedMutationArgs(guards []LockGuard, entry *preparedEntry) ([]string, []
 			keyCount++
 		}
 	}
-	keys := make([]string, 0, keyCount)
-	args := make([]any, 0, len(guards)+6+valueCount)
-	args = append(args, len(guards))
-	for _, guard := range guards {
-		keys = append(keys, guard.Key)
-		args = append(args, guard.Owner)
-	}
+	keys := guardKeys(guards, keyCount)
+	args := guardArgs(guards, argCount+valueCount)
 	if entry == nil {
 		return keys, append(args, 0, "", 0, 0, 0)
 	}
@@ -121,8 +144,13 @@ func guardedMutationArgs(guards []LockGuard, entry *preparedEntry) ([]string, []
 	case TypeString:
 		args = append(args, entry.stringValue)
 	case TypeHash:
-		// 固定字段顺序，使增量脚本部分失败时已执行的字段顺序可预测。
-		for _, field := range slices.Sorted(maps.Keys(entry.mapValues)) {
+		// 按已知字段数一次分配，覆盖和增量都保持字典序，使增量部分失败时已执行的字段顺序可预测。
+		fields := make([]string, 0, len(entry.mapValues))
+		for field := range entry.mapValues {
+			fields = append(fields, field)
+		}
+		slices.Sort(fields)
+		for _, field := range fields {
 			args = append(args, field, entry.mapValues[field])
 		}
 	case TypeZSet:
@@ -131,6 +159,9 @@ func guardedMutationArgs(guards []LockGuard, entry *preparedEntry) ([]string, []
 		}
 	default:
 		args = append(args, entry.values...)
+	}
+	if entry.lockTTL > 0 {
+		args = append(args, ttlMilliseconds(entry.lockTTL))
 	}
 	return keys, args
 }
@@ -157,17 +188,15 @@ func (s *RedisStore) prepareGuardedMutation(guards []LockGuard, entry *preparedE
 	if len(guards) == 0 {
 		return nil, nil, errors.Errorf("缓存提交缺少锁guard")
 	}
-	// 公开 DeleteKeys 已在 ApplyMutation 清理；SCAN/ZSCAN 给出的物理 key 再 trim 会误删其无空白别名。
-	deleteKeys = uniqueSortedKeys(slices.Clone(deleteKeys))
-	keys, args := guardedMutationArgs(guards, entry)
+	// 只在自有 KEYS 尾部排序去重，保留锁和写入条目的位置，也不改动调用方切片。
+	// 公开 DeleteKeys 已在 ApplyMutation 清理；SCAN/ZSCAN 返回的物理 key 必须保留原始字节。
+	keys, args := guardedMutationArgs(guards, entry, len(deleteKeys))
+	deleteStart := len(keys)
 	keys = append(keys, deleteKeys...)
-	if err := rejectGuardKeyOverlap(guards, keys[len(guards):]...); err != nil {
+	deletes := uniqueSortedKeys(keys[deleteStart:])
+	keys = keys[:deleteStart+len(deletes)]
+	if err := s.validateGuardedKeys(keys, len(guards)); err != nil {
 		return nil, nil, errors.Tag(err)
-	}
-	if s.knownDistributedClient() {
-		if err := validateSameRedisSlot(keys); err != nil {
-			return nil, nil, errors.Tag(err)
-		}
 	}
 	return keys, args, nil
 }
@@ -204,14 +233,10 @@ func (s *RedisStore) writePreparedEntriesGuardedChunk(ctx context.Context, guard
 	pipe := s.client.Pipeline()
 	cmds := make([]pipelineCmd, 0, len(entries))
 	for index, entry := range entries {
-		keys, args := guardedMutationArgs(guards, &entry)
-		if err := rejectGuardKeyOverlap(guards, keys[len(guards):]...); err != nil {
+		// 这里只排队写入新快照，旧 key 由后续对账阶段单独删除。
+		keys, args := guardedMutationArgs(guards, &entry, 0)
+		if err := s.validateGuardedKeys(keys, len(guards)); err != nil {
 			return errors.Tag(err)
-		}
-		if s.knownDistributedClient() {
-			if err := validateSameRedisSlot(keys); err != nil {
-				return errors.Tag(err)
-			}
 		}
 		var cmd redis.Cmder
 		// 首条 EVAL 装载脚本后才用 SHA，重放批次则全部发送原文。
@@ -237,7 +262,7 @@ func normalizeLockGuardError(err error) error {
 		return nil
 	}
 	if strings.Contains(strings.ToLower(err.Error()), "tablecache lock lost") {
-		return errors.Wrapf(ErrRefreshLockLost, "缓存提交锁owner已失效")
+		return &lockFailure{errors.Wrapf(ErrRefreshLockLost, "缓存提交锁owner已失效")}
 	}
 	return err
 }

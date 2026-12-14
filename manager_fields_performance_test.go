@@ -44,7 +44,16 @@ func TestNormalizePartialHashEntryFieldSet(t *testing.T) {
 	}
 }
 
-// BenchmarkNormalizePartialHashEntry 覆盖单字段和大字段集合，单独量化回源结果校验的 map 构造与遍历成本。
+// TestPartialHashDuplicateCannotHideExtraField 验证字段数相等时重复字段不会掩盖越界写入。
+func TestPartialHashDuplicateCannotHideExtraField(t *testing.T) {
+	entry := Entry{Key: "tc:user:1", Type: TypeHash, Value: map[string]string{"name": "Ada", "role": "admin"}}
+	_, err := normalizePartialHashEntry(entry.Key, []string{"name", "name"}, entry)
+	if !errors.Is(err, ErrPartialHashUnsupported) || !strings.Contains(err.Error(), "未请求字段[role]") {
+		t.Fatalf("expected unrequested role, got %v", err)
+	}
+}
+
+// BenchmarkNormalizePartialHashEntry 覆盖单字段和大字段集合，单独量化回源结果校验成本。
 func BenchmarkNormalizePartialHashEntry(b *testing.B) {
 	for _, count := range []int{1, 32, 1000} {
 		fields := make([]string, count)

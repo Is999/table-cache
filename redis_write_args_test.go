@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -162,6 +163,127 @@ func TestValidateSameRedisSlotPreservesKeys(t *testing.T) {
 			err := validateSameRedisSlot(test.keys)
 			if (err != nil) != test.wantErr || !slices.Equal(test.keys, before) {
 				t.Fatalf("slot validation keys=%q error=%v", test.keys, err)
+			}
+		})
+	}
+}
+
+// TestCleanLockGuards 验证锁与 owner 成对排序去重，并保持调用方输入及校验顺序。
+func TestCleanLockGuards(t *testing.T) {
+	a := LockGuard{Key: "a", Owner: "first"}
+	b := LockGuard{Key: "b", Owner: "second"}
+	conflict := LockGuard{Key: "a", Owner: "other"}
+	for _, test := range []struct {
+		name    string
+		guards  []LockGuard
+		want    []LockGuard
+		wantErr string
+	}{
+		{name: "single", guards: []LockGuard{a}, want: []LockGuard{a}},
+		{name: "ordered", guards: []LockGuard{a, b}, want: []LockGuard{a, b}},
+		{name: "trim owner", guards: []LockGuard{a, {Key: "b", Owner: " second "}}, want: []LockGuard{a, b}},
+		{name: "sort and merge", guards: []LockGuard{b, a, {Key: " b ", Owner: "second"}}, want: []LockGuard{a, b}},
+		{name: "owner conflict", guards: []LockGuard{a, conflict}, wantErr: "锁[a]包含冲突owner"},
+		// 所有锁均须通过非空检查，再按 key 查找冲突，避免只根据前两项提前返回。
+		{name: "empty before conflict", guards: []LockGuard{a, conflict, {Key: "b", Owner: " "}}, wantErr: "锁guard不能为空"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			original := slices.Clone(test.guards)
+			got, err := cleanLockGuards(test.guards)
+			if !slices.Equal(test.guards, original) || !slices.Equal(got, test.want) {
+				t.Fatalf("cleanLockGuards() = %v, want %v; input=%v, want %v", got, test.want, test.guards, original)
+			}
+			if test.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), test.wantErr) {
+					t.Fatalf("cleanLockGuards() error = %v, want %q", err, test.wantErr)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// BenchmarkCleanOrderedLockGuards 衡量前缀写入各阶段重复校验同一组有序锁的成本。
+func BenchmarkCleanOrderedLockGuards(b *testing.B) {
+	guards := []LockGuard{
+		{Key: "tcm:{guards}:commit", Owner: "commit-owner"},
+		{Key: "tcm:{guards}:refresh", Owner: "refresh-owner"},
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := cleanLockGuards(guards); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// TestRedisGuardedMutationArgs 验证只对待删段去重，保留锁、业务 key、临时 key 的位置及 Hash 参数顺序。
+func TestRedisGuardedMutationArgs(t *testing.T) {
+	store := NewRedisStore(nil, WithDefaultJitterRatio(0))
+	guards := []LockGuard{
+		{Key: "tc:{args}:lock-b", Owner: "second"},
+		{Key: "tc:{args}:lock-a", Owner: "first"},
+	}
+	// 模拟 SCAN 重复返回物理 key，末尾空格必须与无空格的同名项分开处理。
+	deleteKeys := []string{"tc:{args}:old ", "tc:{args}:old", "tc:{args}:old "}
+	before := slices.Clone(deleteKeys)
+	for _, overwrite := range []bool{false, true} {
+		t.Run(fmt.Sprintf("overwrite=%t", overwrite), func(t *testing.T) {
+			entry, err := store.prepareWriteEntry(Entry{
+				Key: "tc:{args}:value", Type: TypeHash, Value: map[string]string{"z": "last", "a": "first"},
+				TTL: time.Second, Overwrite: new(overwrite),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			keys, args, err := store.prepareGuardedMutation(guards, &entry, deleteKeys)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(deleteKeys, before) {
+				t.Fatal("guarded mutation changed the caller's delete keys")
+			}
+
+			// 前三项是按锁 key 排序的 guard 和目标 Hash，只有覆盖写在删除段前插入临时 key。
+			wantKeys := []string{"tc:{args}:lock-a", "tc:{args}:lock-b", "tc:{args}:value"}
+			overwriteFlag := 0
+			if overwrite {
+				overwriteFlag = 1
+				if len(keys) < 4 || keys[3] == entry.key || redisClusterHashTag(keys[3]) != "args" {
+					t.Fatalf("missing same-slot temporary key in %q", keys)
+				}
+				wantKeys = append(wantKeys, keys[3])
+			}
+			wantKeys = append(wantKeys, "tc:{args}:old", "tc:{args}:old ")
+			if !slices.Equal(keys, wantKeys) {
+				t.Fatalf("KEYS = %q, want %q", keys, wantKeys)
+			}
+			// 锁 owner 须与 KEYS 一一匹配，字段按字典序与值配对。
+			wantArgs := []any{2, "first", "second", 1, "hash", int64(1000), overwriteFlag, 4, "a", "first", "z", "last"}
+			if !slices.Equal(args, wantArgs) {
+				t.Fatalf("ARGV = %v, want %v", args, wantArgs)
+			}
+		})
+	}
+}
+
+// BenchmarkRedisGuardedDeleteArgs 测量默认和最大删除批次的 key 整理与 Lua 参数构造开销。
+func BenchmarkRedisGuardedDeleteArgs(b *testing.B) {
+	store := NewRedisStore(nil)
+	guards := []LockGuard{{Key: "tc:{bench}:lock", Owner: "owner"}}
+	for _, count := range []int{defaultUnlinkChunkSize, maxUnlinkChunkSize} {
+		b.Run(fmt.Sprint(count), func(b *testing.B) {
+			// 固定逆序输入，避免把 key 生成或网络 I/O 计入每批开销。
+			keys := make([]string, count)
+			for i := range keys {
+				keys[i] = fmt.Sprintf("tc:{bench}:%05d", count-i)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, _, err := store.prepareGuardedMutation(guards, nil, keys); err != nil {
+					b.Fatal(err)
+				}
 			}
 		})
 	}

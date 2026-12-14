@@ -2,7 +2,9 @@ package tablecache
 
 import (
 	"context"
+	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -224,16 +226,235 @@ func TestRedisStorePrefixIndexRequiresGuard(t *testing.T) {
 	}
 }
 
-// prefixIndexIOHook 仅统计待测调用期间的 Redis I/O，区分入口拒绝与提交后失败。
+// TestPrefixIndexMemberPreflight 验证额外保留项和直接登记都不能留下无法带锁删除的成员。
+func TestPrefixIndexMemberPreflight(t *testing.T) {
+	for _, topology := range []string{"memory", "single", "cluster"} {
+		t.Run(topology, func(t *testing.T) {
+			client := collectionTestClient(t, topology)
+			store := NewRedisStore(client)
+			if topology == "memory" {
+				// 用现有集群装饰器在离线测试中同样检查跨槽。
+				store = NewRedisStore(&testMasterScanner{UniversalClient: client, clusterOptions: &redis.ClusterOptions{}})
+			}
+			hook := &prefixIndexIOHook{}
+			client.AddHook(hook)
+			root := "itc:" + newLockValue() + ":"
+			ns := root + "{index-a}:"
+			idx, lock, key := ns+"index", ns+"lock", ns+"rows:item"
+			for _, tc := range []struct{ name, member, want string }{
+				{"guard", " " + lock + " ", "锁guard重叠"},
+				{"slot", root + "{index-b}:other", "跨slot"},
+			} {
+				if topology == "single" && tc.name == "slot" {
+					continue
+				}
+				t.Run(tc.name, func(t *testing.T) {
+					guards := []LockGuard{{Key: lock, Owner: "owner"}}
+					entry := Entry{Key: key, Type: TypeString, Value: "new"}
+					// 不创建真实锁，任何访问 Redis 的尝试都说明预检太迟。
+					hook.calls.Store(0)
+					hook.record.Store(true)
+					n, replaceErr := store.ReplacePrefix(t.Context(), PrefixReplaceMutation{
+						Guards: guards, Prefix: ns + "rows:", Entries: []Entry{entry}, KeepKeys: []string{key, tc.member},
+						IndexKey: idx, IndexTTL: time.Minute, ReadyKey: ns + "ready", DeletePatterns: []string{RedisPrefixPattern(ns + "rows:")},
+					})
+					applyErr := store.ApplyMutation(t.Context(), StoreMutation{Guards: guards, AddIndex: []PrefixIndexMutation{
+						{IndexKey: idx, TTL: time.Minute, Keys: []string{key}},
+						{IndexKey: idx, TTL: time.Minute, Keys: []string{tc.member}},
+					}})
+					hook.record.Store(false)
+					if n != 0 || replaceErr == nil || !strings.Contains(replaceErr.Error(), tc.want) || applyErr == nil || !strings.Contains(applyErr.Error(), tc.want) || hook.calls.Load() != 0 {
+						t.Fatalf("deleted=%d, replace=%v, apply=%v, calls=%d, want %q before I/O", n, replaceErr, applyErr, hook.calls.Load(), tc.want)
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestReplacePrefixPreflightsAllEntries 验证第二批的确定性错误不会撤销 ready、登记索引或写入第一批。
+func TestReplacePrefixPreflightsAllEntries(t *testing.T) {
+	server := runStandaloneRedis(t)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	// Cluster 装饰器启用真实的同槽校验，不需要连接外部集群。
+	store := NewRedisStore(&testMasterScanner{UniversalClient: client, clusterOptions: &redis.ClusterOptions{}})
+	const prefix = "tc:{preflight}:rows:"
+	guards := acquireTestLockGuard(t, store, prefix+"commit")
+	hook := &prefixIndexIOHook{}
+	client.AddHook(hook)
+	for _, test := range []struct{ name, invalidKey, wantErr string }{
+		{"guard", " " + guards[0].Key + " ", "锁guard重叠"},
+		{"slot", "tc:{elsewhere}:row", "跨slot"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			entries := make([]Entry, defaultWriteBatchChunkSize+1)
+			for i := range defaultWriteBatchChunkSize {
+				entries[i] = Entry{Key: fmt.Sprintf("%s%d", prefix, i), Type: TypeString, Value: "new"}
+			}
+			entries[defaultWriteBatchChunkSize] = Entry{Key: test.invalidKey, Type: TypeString, Value: "invalid"}
+			hook.calls.Store(0)
+			hook.record.Store(true)
+			deleted, err := store.ReplacePrefix(t.Context(), PrefixReplaceMutation{
+				Guards: guards, Prefix: prefix, Entries: entries, DeletePatterns: []string{RedisPrefixPattern(prefix)},
+				IndexKey: prefix + "index", ReadyKey: prefix + "ready", IndexTTL: time.Hour,
+			})
+			hook.record.Store(false)
+			if deleted != 0 || err == nil || !strings.Contains(err.Error(), test.wantErr) {
+				t.Fatalf("ReplacePrefix() = %d, %v, want 0 and %q", deleted, err, test.wantErr)
+			}
+			if calls := hook.calls.Load(); calls != 0 {
+				t.Fatalf("invalid second batch sent %d Redis calls, want 0", calls)
+			}
+		})
+	}
+}
+
+// TestPrefixIndexMissingShardDoesNotMaskRedisError 确保分片顺序不影响失败分类，也不误触发全库扫描。
+func TestPrefixIndexMissingShardDoesNotMaskRedisError(t *testing.T) {
+	for _, wrongType := range []int{0, 1} {
+		t.Run(fmt.Sprintf("wrong_type=%d", wrongType), func(t *testing.T) {
+			server := runStandaloneRedis(t)
+			client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+			t.Cleanup(func() { _ = client.Close() })
+			store := &deletePatternCountingStore{RedisStore: NewRedisStore(client)}
+			manager, err := newTestManager(store, []Target{{Index: "mixed", Key: "mixed:", Type: TypeString}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			prefix := defaultPhysicalKey("mixed:")
+			target := manager.prefixTargetsM[prefix]
+			index, ready := manager.prefixIndexKey(target), manager.prefixIndexReadyKey(target)
+			// 位图声明两个活跃分片，实际一个缺失，另一个会令 ZSCORE 返回 WRONGTYPE。
+			ctx := t.Context()
+			if err := client.MSet(ctx, ready, "1", index, prefixIndexManifestValue,
+				prefixIndexActiveKey(index), encodePrefixIndexBitmap(3),
+				prefixIndexShardKey(index, wrongType), "wrong type", prefix+"live", "value").Err(); err != nil {
+				t.Fatal(err)
+			}
+			err = manager.DeleteByPrefix(ctx, prefix)
+			if err == nil || !strings.Contains(err.Error(), "WRONGTYPE") || errors.Is(err, ErrPrefixIndexUntrusted) {
+				t.Fatalf("DeleteByPrefix() = %v, want WRONGTYPE", err)
+			}
+			if calls := store.deletePatternCalls.Load(); calls != 0 {
+				t.Fatalf("unexpected SCAN fallback: %d calls", calls)
+			}
+			if n, err := client.Exists(ctx, ready, prefix+"live").Result(); err != nil || n != 2 {
+				t.Fatalf("ready and business key count = %d, %v, want 2, nil", n, err)
+			}
+		})
+	}
+}
+
+// TestPrefixIndexShardFailureStopsDispatch 让每个已启动的分片在入口失败，未启动的分片不能再发起查询。
+func TestPrefixIndexShardFailureStopsDispatch(t *testing.T) {
+	server := runStandaloneRedis(t)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	store := NewRedisStore(client)
+	guards := acquireTestLockGuard(t, store, "dispatch")
+	ctx := t.Context()
+	const index = "index:dispatch"
+	// 全部哨兵可通过批量验信，仅在并发删除阶段拦截单条 ZSCORE。
+	pipe := client.Pipeline()
+	pipe.Set(ctx, index, prefixIndexManifestValue, time.Hour)
+	pipe.Set(ctx, prefixIndexActiveKey(index), encodePrefixIndexBitmap(^uint64(0)), time.Hour)
+	for shard := range prefixIndexShardCount {
+		pipe.ZAdd(ctx, prefixIndexShardKey(index, shard), redis.Z{Score: prefixIndexSentinelScore, Member: prefixIndexSentinel})
+	}
+	if _, err := pipe.Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	hook := &prefixIndexIOHook{probeErr: errors.New("shard probe failed")}
+	client.AddHook(hook)
+	deleted, err := store.DeletePrefixIndexKeys(ctx, index, 100, guards)
+	if deleted != 0 || !errors.Is(err, hook.probeErr) {
+		t.Fatalf("DeletePrefixIndexKeys() = %d, %v, want 0 and shard failure", deleted, err)
+	}
+	if probes := hook.calls.Load(); probes == 0 || probes > prefixIndexShardConcurrency {
+		t.Fatalf("started %d shard probes, want 1..%d", probes, prefixIndexShardConcurrency)
+	}
+}
+
+// TestPrefixIndexShardKeepsPhysicalKeysAndPartialCount 验证 ZSCAN 仅删除原始成员，尾部验信失败仍计已确认删除量。
+func TestPrefixIndexShardKeepsPhysicalKeysAndPartialCount(t *testing.T) {
+	server := runStandaloneRedis(t)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	store := NewRedisStore(client)
+	guards := acquireTestLockGuard(t, store, "partial")
+	ctx := t.Context()
+	const index = "index:partial"
+	// 尾空白是物理 key 的一部分；分值和哨兵即使恰好也是 Redis key，也不属于待删业务成员。
+	if err := client.MSet(ctx, index, prefixIndexManifestValue, prefixIndexActiveKey(index), encodePrefixIndexBitmap(1),
+		"row", "keep", "row ", "stale", "1", "score", "2", "score", prefixIndexSentinel, "sentinel").Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.ZAdd(ctx, prefixIndexShardKey(index, 0),
+		redis.Z{Score: 1, Member: "row"}, redis.Z{Score: 2, Member: "row "},
+		redis.Z{Score: prefixIndexSentinelScore, Member: prefixIndexSentinel}).Err(); err != nil {
+		t.Fatal(err)
+	}
+	// 第一次批量验信、第二次分片入口均成功，仅令第三次分片尾部验信失败。
+	var probes atomic.Int64
+	failure := errors.New("final probe failed")
+	client.AddHook(&redisBeforeHook{
+		match:  func(cmd redis.Cmder) bool { return cmd.Name() == "zscore" && probes.Add(1) == 3 },
+		before: func(context.Context, redis.Cmder) error { return failure },
+	})
+	deleted, err := store.deletePrefixIndexKeysGuarded(ctx, index, 1, map[string]struct{}{"row": {}}, guards)
+	if deleted != 1 || !errors.Is(err, failure) {
+		t.Fatalf("deletePrefixIndexKeysGuarded() = %d, %v, want 1 and final probe failure", deleted, err)
+	}
+	if err := client.Get(ctx, "row ").Err(); err != redis.Nil {
+		t.Fatalf("stale physical key: %v, want redis.Nil", err)
+	}
+	if n, err := client.Exists(ctx, "row", "1", "2", prefixIndexSentinel).Result(); err != nil || n != 4 {
+		t.Fatalf("preserved key count = %d, %v, want 4, nil", n, err)
+	}
+}
+
+// TestPrefixReplaceKeepKeys 验证同名快照和额外标记合并后都按裁剪后的 key 去重，输入保持不变。
+func TestPrefixReplaceKeepKeys(t *testing.T) {
+	entries := []Entry{{Key: " b "}, {Key: "a"}, {Key: "b"}}
+	for _, test := range []struct {
+		name       string
+		keys, want []string
+	}{
+		{"same", []string{" b ", "a", "b"}, []string{"a", "b"}},
+		{"different", []string{" c ", "a", "  "}, []string{"a", "b", "c"}},
+		{"marker", []string{"marker"}, []string{"a", "b", "marker"}},
+		{"entries_only", nil, []string{"a", "b"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			beforeEntries, beforeKeys := slices.Clone(entries), slices.Clone(test.keys)
+			got := prefixReplaceKeepKeys(entries, test.keys)
+			if !slices.Equal(got, test.want) {
+				t.Fatalf("keep keys = %q, want %q", got, test.want)
+			}
+			got[0] = "changed"
+			if !reflect.DeepEqual(entries, beforeEntries) || !slices.Equal(test.keys, beforeKeys) {
+				t.Fatal("keep keys must not mutate or alias the input")
+			}
+		})
+	}
+}
+
+// prefixIndexIOHook 统计待测调用期间的 Redis I/O，或仅拦截删除阶段的单条哨兵探测。
 type prefixIndexIOHook struct {
-	record atomic.Bool
-	calls  atomic.Int64
+	record   atomic.Bool
+	calls    atomic.Int64
+	probeErr error // 非空时单独统计并拒绝 ZSCORE，批量验信仍正常执行。
 }
 
 func (h *prefixIndexIOHook) DialHook(next redis.DialHook) redis.DialHook { return next }
 
 func (h *prefixIndexIOHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 	return func(ctx context.Context, cmd redis.Cmder) error {
+		if h.probeErr != nil && cmd.Name() == "zscore" {
+			h.calls.Add(1)
+			return h.probeErr
+		}
 		if h.record.Load() {
 			h.calls.Add(1)
 		}

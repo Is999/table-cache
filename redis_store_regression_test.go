@@ -14,6 +14,7 @@ import (
 
 	"github.com/Is999/go-utils/errors"
 	"github.com/alicebob/miniredis/v2"
+	miniredisserver "github.com/alicebob/miniredis/v2/server"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -211,6 +212,287 @@ func TestRedisStoreAcquireRefreshLockReturnsCurrentOwner(t *testing.T) {
 	}
 }
 
+// TestRedisStoreAcquireAndClear 验证抢锁方清理、竞争者隔离和响应丢失后的同 owner 重放。
+func TestRedisStoreAcquireAndClear(t *testing.T) {
+	ctx := t.Context()
+	const lock, marker = "lock:{one}", "marker:{one}"
+	for _, topology := range []string{"memory", "single", "cluster"} {
+		t.Run(topology, func(t *testing.T) {
+			client := collectionTestClient(t, topology)
+			store := NewRedisStore(client)
+			prefix := "tc:acquire:" + newLockValue() + ":"
+			lk, mk := prefix+lock, prefix+marker
+			defer func() {
+				if err := client.Unlink(ctx, lk, mk).Err(); err != nil {
+					t.Error(err)
+				}
+			}()
+			if ok, _, err := store.acquireRefreshLock(ctx, lk, "owner", time.Minute, lk); err == nil || ok {
+				t.Fatal("lock cannot be its own marker")
+			}
+			if topology == "cluster" {
+				if ok, _, err := store.acquireRefreshLock(ctx, lk, "owner", time.Minute, prefix+"marker:{two}"); err == nil || ok || !strings.Contains(err.Error(), "跨slot") {
+					t.Fatalf("cross-slot acquire = %v, %v", ok, err)
+				}
+			}
+			for _, caller := range []string{"owner", "contender", "owner"} {
+				if err := client.Set(ctx, mk, "completed", time.Minute).Err(); err != nil {
+					t.Fatal(err)
+				}
+				locked, actual, err := store.acquireRefreshLock(ctx, lk, caller, time.Minute, mk)
+				if err != nil || locked != (caller == "owner") || actual.owner != "owner" || actual.completed {
+					t.Fatalf("acquire(%s) = %v, %+v, %v", caller, locked, actual, err)
+				}
+				if n, err := client.Exists(ctx, mk).Result(); err != nil || (n == 0) != locked {
+					t.Fatalf("marker after %s: count=%d err=%v", caller, n, err)
+				}
+			}
+			if err := client.Set(ctx, mk, "owner", time.Minute).Err(); err != nil {
+				t.Fatal(err)
+			}
+			locked, actual, err := store.acquireRefreshLock(ctx, lk, "contender", time.Minute, mk)
+			if err != nil || locked || actual.owner != "owner" || !actual.completed {
+				t.Fatalf("published result: %v, %+v, %v", locked, actual, err)
+			}
+			if n, err := client.Exists(ctx, lk, mk).Result(); err != nil || n != 2 {
+				t.Fatalf("contender removed evidence: %d %v", n, err)
+			}
+		})
+	}
+}
+
+// TestRedisStoreMissMarkerFailure 验证管道第二项出错不会误触发回源，已命中的负缓存优先。
+func TestRedisStoreMissMarkerFailure(t *testing.T) {
+	for _, hidden := range []bool{false, true} {
+		t.Run(fmt.Sprint(hidden), func(t *testing.T) {
+			ctx := t.Context()
+			c := collectionTestClient(t, "memory")
+			m, err := NewManager(NewRedisStore(c), []Target{{Key: "missing", Type: TypeHash, AllowEmptyMarker: true}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			const key = "tc:missing"
+			if hidden {
+				if err := c.Set(ctx, m.emptyKey(key), "1", time.Minute).Err(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			failure := stdErrors.New("collection marker unavailable")
+			h := &redisFaultHook{partialPipelineCommands: 1, pipelineErr: failure, pipelineMatch: func(cmds []redis.Cmder) bool {
+				if len(cmds) != 2 || cmds[0].Name() != "exists" || cmds[1].Name() != "exists" {
+					return false
+				}
+				cmds[1].SetErr(failure)
+				return true
+			}}
+			c.AddHook(h)
+			r, err := m.GetState(ctx, key, nil)
+			if !h.fired.Load() || (hidden && (err != nil || r.State != LookupStateEmpty)) || (!hidden && !stdErrors.Is(err, failure)) {
+				t.Fatalf("hidden=%t result=%+v err=%v", hidden, r, err)
+			}
+		})
+	}
+}
+
+// TestRedisStorePublishFailure 验证发布未送达时独立放锁，已写业务值仍然可读。
+func TestRedisStorePublishFailure(t *testing.T) {
+	ctx := t.Context()
+	c := collectionTestClient(t, "memory")
+	const key = "tc:missing"
+	logger := &recordingLogger{}
+	m, err := NewManager(NewRedisStore(c), []Target{{Key: "missing", Type: TypeString, Loader: func(context.Context, LoadParams) ([]Entry, error) {
+		return []Entry{{Key: key, Value: "loaded"}}, nil
+	}}}, WithLogger(logger))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &redisFaultHook{processMatch: func(cmd redis.Cmder) bool {
+		a := cmd.Args()
+		return cmd.Name() == "evalsha" && len(a) > 5 && a[1] == releaseLockScript.Hash() && a[3] == m.lockKey(key)
+	}}
+	c.AddHook(h)
+	var v string
+	r, err := m.GetOrRefresh(ctx, key, &v)
+	if err != nil || r.State != LookupStateHit || v != "loaded" || !h.fired.Load() || !logger.contains("rebuild_result_write_failed") {
+		t.Fatalf("result=%+v value=%q err=%v log=%v", r, v, err, logger.messages())
+	}
+	result := m.refreshResultKey(key, nil, refreshOptions{requested: true, missTriggered: true})
+	if n, err := c.Exists(ctx, result, m.lockKey(key)).Result(); err != nil || n != 0 {
+		t.Fatalf("residual: %d %v", n, err)
+	}
+}
+
+// TestRedisStorePublishAndRelease 验证发布时的存活条件、同槽约束和换锁后的重放隔离。
+func TestRedisStorePublishAndRelease(t *testing.T) {
+	for _, topology := range []string{"memory", "single", "cluster"} {
+		t.Run(topology, func(t *testing.T) {
+			ctx := t.Context()
+			c := collectionTestClient(t, topology)
+			s := NewRedisStore(c, WithDefaultJitterRatio(0))
+			p := "tc:publish:" + newLockValue() + ":"
+			guard := LockGuard{Key: p + "lock:{one}", Owner: "first"}
+			key, result := p+"value:{one}", p+"result:{one}"
+			defer func() {
+				if err := c.Unlink(ctx, guard.Key, key, result).Err(); err != nil {
+					t.Error(err)
+				}
+			}()
+			if err := c.Set(ctx, guard.Key, guard.Owner, time.Minute).Err(); err != nil {
+				t.Fatal(err)
+			}
+			if topology == "cluster" {
+				if err := s.publishAndRelease(ctx, guard, result, time.Minute, p+"value:{two}"); err == nil || !strings.Contains(err.Error(), "跨slot") {
+					t.Fatalf("cross slot: %v", err)
+				}
+			}
+			// 值先过期时仍释放锁，不能留下正向完成凭据。
+			if err := s.publishAndRelease(ctx, guard, result, time.Minute, key); err != nil {
+				t.Fatal(err)
+			}
+			if n, err := c.Exists(ctx, guard.Key, result).Result(); err != nil || n != 0 {
+				t.Fatalf("expired: %d %v", n, err)
+			}
+			if err := c.MSet(ctx, guard.Key, guard.Owner, key, "live").Err(); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.publishAndRelease(ctx, guard, result, time.Minute, key); err != nil {
+				t.Fatal(err)
+			}
+			if v, err := c.Get(ctx, result).Result(); err != nil || v != guard.Owner {
+				t.Fatalf("result: %q %v", v, err)
+			}
+			if ttl, err := c.PTTL(ctx, result).Result(); err != nil || ttl <= 0 || ttl > time.Minute {
+				t.Fatalf("TTL %v %v", ttl, err)
+			}
+			if n, err := c.Exists(ctx, guard.Key).Result(); err != nil || n != 0 {
+				t.Fatalf("locked: %d %v", n, err)
+			}
+			// 模拟首次响应丢失后另一实例已取得锁并发布新代际。
+			if err := c.MSet(ctx, guard.Key, "second", result, "second").Err(); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.publishAndRelease(ctx, guard, result, time.Minute, key); !errors.Is(err, ErrRefreshLockLost) {
+				t.Fatalf("replay: %v", err)
+			}
+			for _, k := range []string{guard.Key, result} {
+				if v, err := c.Get(ctx, k).Result(); err != nil || v != "second" {
+					t.Fatalf("changed %s: %q %v", k, v, err)
+				}
+			}
+		})
+	}
+}
+
+// TestRedisStoreDeleteAndRelease 验证固定键删除只提交一次，重放不能影响新的持锁者。
+func TestRedisStoreDeleteAndRelease(t *testing.T) {
+	for _, topology := range []string{"memory", "single", "cluster"} {
+		t.Run(topology, func(t *testing.T) {
+			ctx := t.Context()
+			client := collectionTestClient(t, topology)
+			store := NewRedisStore(client)
+			p := "tc:delete:" + newLockValue() + ":"
+			guard := LockGuard{Key: p + "lock:{one}", Owner: "old"}
+			key, marker := p+"value:{one}", p+"result:{one}"
+			keys := []string{key, marker}
+			defer func() {
+				if err := client.Unlink(ctx, guard.Key, key, marker).Err(); err != nil {
+					t.Error(err)
+				}
+			}()
+			if err := client.MSet(ctx, guard.Key, guard.Owner, key, "before", marker, "old").Err(); err != nil {
+				t.Fatal(err)
+			}
+			for _, invalid := range [][]string{nil, {guard.Key}, slices.Repeat(keys, 4)} {
+				if err := store.deleteAndRelease(ctx, guard, invalid); err == nil {
+					t.Fatalf("accepted keys %v", invalid)
+				}
+			}
+			if topology == "cluster" {
+				if err := store.deleteAndRelease(ctx, guard, []string{key, p + "key:{two}"}); err == nil || !strings.Contains(err.Error(), "跨slot") {
+					t.Fatalf("cross-slot delete: %v", err)
+				}
+			}
+			if count, err := client.Exists(ctx, guard.Key, key, marker).Result(); err != nil || count != 3 {
+				t.Fatalf("invalid delete changed keys: %d %v", count, err)
+			}
+			if err := store.deleteAndRelease(ctx, guard, keys); err != nil {
+				t.Fatal(err)
+			}
+			if count, err := client.Exists(ctx, guard.Key, key, marker).Result(); err != nil || count != 0 {
+				t.Fatalf("incomplete delete: %d %v", count, err)
+			}
+			// 首次提交成功但调用方丢失响应。无锁重放和换锁后重放都必须失败。
+			if err := store.deleteAndRelease(ctx, guard, keys); !errors.Is(err, ErrRefreshLockLost) {
+				t.Fatalf("replay without lock: %v", err)
+			}
+			if err := client.MSet(ctx, guard.Key, "new", key, "after", marker, "new").Err(); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.deleteAndRelease(ctx, guard, keys); !errors.Is(err, ErrRefreshLockLost) {
+				t.Fatalf("replay after rotation: %v", err)
+			}
+			for k, want := range map[string]string{guard.Key: "new", key: "after", marker: "new"} {
+				if got, err := client.Get(ctx, k).Result(); err != nil || got != want {
+					t.Fatalf("replay changed %s: %q %v", k, got, err)
+				}
+			}
+		})
+	}
+}
+
+// TestRedisStoreDeleteAndReleaseFailure 验证提交命令失败时保留原值，并按原持锁者单独清理锁。
+func TestRedisStoreDeleteAndReleaseFailure(t *testing.T) {
+	srv := miniredis.RunT(t)
+	srv.Server().SetPreHook(func(p *miniredisserver.Peer, cmd string, args ...string) bool {
+		if strings.EqualFold(cmd, "unlink") {
+			p.WriteError("ERR injected delete failure")
+			return true
+		}
+		return false
+	})
+	client := redis.NewClient(&redis.Options{Addr: srv.Addr()})
+	defer client.Close()
+	m, err := NewManager(NewRedisStore(client), []Target{{Key: "fixed", Type: TypeString}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const key = "tc:fixed"
+	if err := srv.Set(key, "original"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.DeleteByKey(t.Context(), key); err == nil || !strings.Contains(err.Error(), "injected delete failure") {
+		t.Fatalf("delete error: %v", err)
+	}
+	if got, err := srv.Get(key); err != nil || got != "original" || srv.Exists(m.lockKey(key)) {
+		t.Fatalf("value=%q err=%v locked=%v", got, err, srv.Exists(m.lockKey(key)))
+	}
+}
+
+// TestRedisStoreAcquireClearFailure 验证清理失败时原标记不变，调用方不会丢下无人释放的锁。
+func TestRedisStoreAcquireClearFailure(t *testing.T) {
+	srv := miniredis.RunT(t)
+	srv.Server().SetPreHook(func(p *miniredisserver.Peer, cmd string, args ...string) bool {
+		if strings.EqualFold(cmd, "unlink") {
+			p.WriteError("ERR injected unlink failure")
+			return true
+		}
+		return false
+	})
+	client := redis.NewClient(&redis.Options{Addr: srv.Addr()})
+	defer client.Close()
+	ctx := t.Context()
+	if err := client.Set(ctx, "marker", "old", time.Minute).Err(); err != nil {
+		t.Fatal(err)
+	}
+	ok, _, err := NewRedisStore(client).acquireRefreshLock(ctx, "lock", "owner", time.Minute, "marker")
+	if ok || err == nil || !strings.Contains(err.Error(), "injected unlink failure") || srv.Exists("lock") {
+		t.Fatalf("acquired=%v err=%v lock=%v", ok, err, srv.Exists("lock"))
+	}
+	if old, err := srv.Get("marker"); err != nil || old != "old" {
+		t.Fatalf("marker=%q err=%v", old, err)
+	}
+}
+
 // TestRedisStoreWriteBatchPrevalidatesAllChunks 验证后续批次非法时首批数据不会提前提交。
 func TestRedisStoreWriteBatchPrevalidatesAllChunks(t *testing.T) {
 	ctx := context.Background()
@@ -243,21 +525,30 @@ func TestRedisStoreReadPageRejectsUnboundedOptions(t *testing.T) {
 		t.Fatalf("HSet() error = %v", err)
 	}
 	cases := []struct {
-		name    string
-		key     string
-		typ     CacheType
-		options ReadPageOptions
+		name     string
+		key      string
+		typ      CacheType
+		options  ReadPageOptions
+		negative bool // 预期命中负索引校验，其余用例均应先返回规模超限
 	}{
-		{name: "negative stop", key: "page:list", typ: TypeList, options: ReadPageOptions{Stop: -1}},
+		{name: "negative stop", key: "page:list", typ: TypeList, options: ReadPageOptions{Stop: -1}, negative: true},
+		{name: "negative zset start", key: "page:zset", typ: TypeZSet, options: ReadPageOptions{Start: -1}, negative: true},
 		{name: "huge stop", key: "page:list", typ: TypeList, options: ReadPageOptions{Stop: math.MaxInt64}},
 		{name: "huge zset stop", key: "page:zset", typ: TypeZSet, options: ReadPageOptions{Stop: math.MaxInt64}},
 		{name: "large count", key: "page:list", typ: TypeList, options: ReadPageOptions{Count: 3}},
 		{name: "large fields", key: "page:hash", typ: TypeHash, options: ReadPageOptions{Fields: []string{"a", "b", "c"}}},
+		{name: "count before range", key: "page:list", typ: TypeList, options: ReadPageOptions{Count: 3, Start: -1}},
+		{name: "fields before range", key: "page:zset", typ: TypeZSet, options: ReadPageOptions{Fields: []string{"a", "b", "c"}, Stop: -1}},
 	}
 	for _, item := range cases {
 		t.Run(item.name, func(t *testing.T) {
-			if _, err := store.ReadPage(ctx, item.key, item.typ, item.options); err == nil {
-				t.Fatalf("ReadPage() error = nil, want bounded page error")
+			_, err := store.ReadPage(ctx, item.key, item.typ, item.options)
+			if item.negative {
+				if err == nil || !strings.Contains(err.Error(), "集合分页范围不能为负数") {
+					t.Fatalf("ReadPage() error = %v, want negative range error", err)
+				}
+			} else if !stdErrors.Is(err, ErrCollectionTooLarge) {
+				t.Fatalf("ReadPage() error = %v, want ErrCollectionTooLarge", err)
 			}
 		})
 	}
@@ -504,6 +795,148 @@ func TestRedisStoreApplyMutationDeleteFailureKeepsIndex(t *testing.T) {
 	}
 	if !testPrefixIndexContains(ctx, client, indexKey, key) {
 		t.Fatalf("index member removed before business delete")
+	}
+}
+
+// TestRedisStoreUnlinkMixedResults 验证同批 UNLINK 部分成功时只重试未确认项，并保留已确认的删除数。
+func TestRedisStoreUnlinkMixedResults(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		retries    int
+		errorFirst bool // 先收到单命令错误，最后一项没有回执
+	}{
+		{name: "retries=0"},
+		{name: "retries=1", retries: 1},
+		{name: "error-first/retries=0", errorFirst: true},
+		{name: "error-first/retries=1", errorFirst: true, retries: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := t.Context()
+			client := collectionTestClient(t, "memory")
+			store := NewRedisStore(client, WithPipelineRetries(test.retries))
+			// 正序先执行三条，回执为 1、0、1。反序只执行两条，报错命令后还有未执行项。
+			keys := []string{"deleted:1", "unknown", "deleted:2", "failed"}
+			retryKeys := []string{"unknown", "failed"}
+			if test.errorFirst {
+				keys = []string{"deleted:1", "deleted:2", "failed", "unknown"}
+				retryKeys = []string{"failed", "unknown"}
+			}
+			failedAt := slices.Index(keys, "failed")
+			original := slices.Clone(keys)
+			if err := client.MSet(ctx, "deleted:1", "a", "deleted:2", "c", "failed", "d").Err(); err != nil {
+				t.Fatal(err)
+			}
+
+			// 分开注入单命令和整批错误，验证末尾的零回执不会掩盖已知原因。
+			commandErr := stdErrors.New("injected UNLINK command failure")
+			execErr := stdErrors.New("injected UNLINK pipeline failure")
+			var batches [][]string
+			client.AddHook(&redisFaultHook{
+				partialPipelineCommands: failedAt,
+				pipelineErr:             execErr,
+				pipelineMatch: func(cmds []redis.Cmder) bool {
+					batch := make([]string, len(cmds))
+					for i, cmd := range cmds {
+						if cmd.Name() != "unlink" || len(cmd.Args()) != 2 {
+							t.Fatalf("expected single-key UNLINK, got %v", cmd.Args())
+						}
+						batch[i] = fmt.Sprint(cmd.Args()[1])
+					}
+					batches = append(batches, batch)
+					if len(batches) != 1 || len(cmds) != len(original) {
+						return false
+					}
+					cmds[failedAt].SetErr(commandErr)
+					return true
+				},
+			})
+
+			deleted, err := store.unlinkKeys(ctx, client, keys)
+			wantBatches := [][]string{original}
+			wantValues := []any{nil, nil, nil, nil}
+			if test.retries == 0 {
+				// 失败列表按 key 排序，两个错误均可检索，未执行的 failed 仍在。
+				pipelineErr, ok := stdErrors.AsType[*PipelineExecError](err)
+				if !ok || !stdErrors.Is(err, commandErr) || !stdErrors.Is(err, execErr) {
+					t.Fatalf("unlinkKeys() error=%v, want PipelineExecError wrapping %v and %v", err, commandErr, execErr)
+				}
+				if deleted != 2 || pipelineErr.Operation != "unlink_keys" || !slices.Equal(pipelineErr.FailedKeys, []string{"failed", "unknown"}) {
+					t.Fatalf("unlinkKeys() deleted=%d operation=%q failed=%v, want 2 unlink_keys [failed unknown]", deleted, pipelineErr.Operation, pipelineErr.FailedKeys)
+				}
+				wantValues[failedAt] = "d"
+			} else {
+				// 重试中 unknown 不存在，只有 failed 产生一次新增删除。
+				if err != nil || deleted != 3 {
+					t.Fatalf("unlinkKeys() deleted=%d error=%v, want 3 and nil", deleted, err)
+				}
+				wantBatches = append(wantBatches, retryKeys)
+			}
+			if !reflect.DeepEqual(batches, wantBatches) || !slices.Equal(keys, original) {
+				t.Fatalf("UNLINK batches=%v want=%v input=%v want=%v", batches, wantBatches, keys, original)
+			}
+			if values, err := client.MGet(ctx, original...).Result(); err != nil || !reflect.DeepEqual(values, wantValues) {
+				t.Fatalf("MGet() values=%v error=%v, want %v", values, err, wantValues)
+			}
+		})
+	}
+}
+
+// TestRedisStoreUnlinkReportsCommandErrors 验证同批次不同命令失败时可分别追踪原因。
+func TestRedisStoreUnlinkReportsCommandErrors(t *testing.T) {
+	client := collectionTestClient(t, "memory")
+	store := NewRedisStore(client, WithPipelineRetries(0))
+	first, second, batch := stdErrors.New("first command"), stdErrors.New("second command"), stdErrors.New("batch")
+	client.AddHook(&redisFaultHook{pipelineErr: batch, pipelineMatch: func(cmds []redis.Cmder) bool {
+		cmds[0].SetErr(first)
+		cmds[1].SetErr(second)
+		return true
+	}})
+	deleted, err := store.unlinkKeys(t.Context(), client, []string{"a", "b"})
+	if deleted != 0 || !stdErrors.Is(err, first) || !stdErrors.Is(err, second) || !stdErrors.Is(err, batch) {
+		t.Fatalf("deleted=%d err=%v, want both command errors and pipeline error", deleted, err)
+	}
+}
+
+// TestRedisStoreUnlinkRetryReportsPendingCause 验证重试成功的 key 不再出现在最终失败列表或错误链中。
+func TestRedisStoreUnlinkRetryReportsPendingCause(t *testing.T) {
+	ctx := t.Context()
+	client := collectionTestClient(t, "memory")
+	store := NewRedisStore(client, WithPipelineRetries(1))
+	if err := client.MSet(ctx, "recovered", "a", "pending", "b").Err(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 第一轮第一项明确报错，第二项没有回执。下一轮放行给第二个 Hook，只有第一项实际删除。
+	firstErr := stdErrors.New("initial command failure")
+	retryErr := stdErrors.New("retry interrupted")
+	attempt := 0
+	client.AddHook(&redisFaultHook{
+		pipelineErr: firstErr,
+		pipelineMatch: func(cmds []redis.Cmder) bool {
+			attempt++
+			if attempt != 1 {
+				return false
+			}
+			cmds[0].SetErr(firstErr)
+			return true
+		},
+	})
+	client.AddHook(&redisFaultHook{
+		partialPipelineCommands: 1,
+		pipelineErr:             retryErr,
+		pipelineMatch:           func([]redis.Cmder) bool { return true },
+	})
+
+	deleted, err := store.unlinkKeys(ctx, client, []string{"recovered", "pending"})
+	pipelineErr, ok := stdErrors.AsType[*PipelineExecError](err)
+	if !ok || !stdErrors.Is(err, retryErr) || stdErrors.Is(err, firstErr) {
+		t.Fatalf("unlinkKeys() error=%v, want only the retry failure", err)
+	}
+	if deleted != 1 || !slices.Equal(pipelineErr.FailedKeys, []string{"pending"}) {
+		t.Fatalf("deleted=%d failed=%v, want 1 and [pending]", deleted, pipelineErr.FailedKeys)
+	}
+	if values, err := client.MGet(ctx, "recovered", "pending").Result(); err != nil || !reflect.DeepEqual(values, []any{nil, "b"}) {
+		t.Fatalf("MGet() values=%v error=%v, want only pending=b", values, err)
 	}
 }
 
@@ -1413,6 +1846,7 @@ type redisFaultHook struct {
 	processMatch            func(redis.Cmder) bool
 	pipelineMatch           func([]redis.Cmder) bool
 	partialPipelineCommands int
+	pipelineErr             error // 指定 Exec 的独立错误，留空使用默认注入错误
 	fired                   atomic.Bool
 }
 
@@ -1498,6 +1932,9 @@ func (h *redisFaultHook) ProcessPipelineHook(next redis.ProcessPipelineHook) red
 				if err := next(ctx, cmds[:end]); err != nil {
 					return err
 				}
+			}
+			if h.pipelineErr != nil {
+				return h.pipelineErr
 			}
 			return fmt.Errorf("injected redis pipeline failure")
 		}
