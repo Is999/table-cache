@@ -1374,6 +1374,131 @@ func TestManagerFixedWriteRenewsLease(t *testing.T) {
 	}
 }
 
+// TestManagerFixedWriteTransportFailure 验证命令未发送和提交回包丢失的错误与最终状态。
+func TestManagerFixedWriteTransportFailure(t *testing.T) {
+	for _, topology := range []string{"memory", "single", "cluster"} {
+		t.Run(topology, func(t *testing.T) {
+			for _, afterCommit := range []bool{false, true} {
+				name, wantValue := "before send", "old"
+				if afterCommit {
+					name, wantValue = "after commit", "new"
+				}
+				t.Run(name, func(t *testing.T) {
+					testFixedWriteTransportFailure(t, topology, afterCommit, wantValue)
+				})
+			}
+		})
+	}
+}
+
+// testFixedWriteTransportFailure 通过真实刷新入口验证失败后数据、完成标记和锁的归属。
+func testFixedWriteTransportFailure(t *testing.T, topology string, afterCommit bool, wantValue string) {
+	t.Helper()
+	ctx := t.Context()
+	client := collectionTestClient(t, topology)
+	// 业务键、锁和完成标记使用同一个唯一 hash tag，清理时只处理本用例的键。
+	targetKey := fmt.Sprintf("{fixed-write-failure:%d}", time.Now().UnixNano())
+	key := "tc:" + targetKey
+	m, err := NewManager(NewRedisStore(client), []Target{{Key: targetKey, Type: TypeString, TTL: time.Minute, Loader: func(_ context.Context, p LoadParams) ([]Entry, error) {
+		return []Entry{{Key: p.Key, Value: "new"}}, nil
+	}}}, WithWait(80*time.Millisecond, 3))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock := m.lockKey(key)
+	result := m.refreshResultKey(key, nil, refreshOptions{requested: true})
+	t.Cleanup(func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := client.Unlink(cleanupCtx, key, lock, result).Err(); err != nil {
+			t.Errorf("clean fixed refresh keys: %v", err)
+		}
+	})
+	if err := client.Set(ctx, key, "old", time.Minute).Err(); err != nil {
+		t.Fatal(err)
+	}
+	// 预载脚本排除 EVALSHA 冷缓存回退，单独观测本轮提交和放锁的命令数。
+	for _, script := range []*redis.Script{guardedMutationScript, releaseLockScript} {
+		if err := script.Load(ctx, client).Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fault := stdErrors.New("injected fixed write transport failure")
+	hook := &fixedWriteFaultHook{lock: lock, key: key, fault: fault}
+	if afterCommit {
+		// 模拟写入成功后、旧调用收到错误前换主，核对旧调用的放锁仍检查 owner。
+		hook.onCommit = func(ctx context.Context) error {
+			return client.Set(ctx, lock, "successor", time.Minute).Err()
+		}
+	}
+	client.AddHook(hook)
+	err = m.RefreshByKey(ctx, key)
+	if !stdErrors.Is(err, fault) || stdErrors.Is(err, ErrRefreshLockLost) {
+		t.Fatalf("refresh error = %v, want original transport failure", err)
+	}
+	if writes, renewals, releases := hook.writes.Load(), hook.renewals.Load(), hook.releases.Load(); writes != 1 || renewals != 0 || releases != 1 {
+		t.Fatalf("commit=%d standalone renewal=%d release=%d, want 1/0/1", writes, renewals, releases)
+	}
+	if value, err := client.Get(ctx, key).Result(); err != nil || value != wantValue {
+		t.Fatalf("value=%q err=%v, want %q", value, err, wantValue)
+	}
+	if count, err := client.Exists(ctx, result).Result(); err != nil || count != 0 {
+		t.Fatalf("completion marker count=%d err=%v, want 0", count, err)
+	}
+	owner, err := client.Get(ctx, lock).Result()
+	if afterCommit {
+		if err != nil || owner != "successor" {
+			t.Fatalf("successor lock owner=%q err=%v", owner, err)
+		}
+	} else if !stdErrors.Is(err, redis.Nil) {
+		t.Fatalf("failed refresh did not release its lock: owner=%q err=%v", owner, err)
+	}
+}
+
+// fixedWriteFaultHook 控制首条固定键提交命令的发送与回包，并记录提交、续期与释放次数。
+type fixedWriteFaultHook struct {
+	prefixIndexIOHook
+	lock, key string
+	fault     error
+	onCommit  func(context.Context) error
+	writes    atomic.Int32
+	renewals  atomic.Int32
+	releases  atomic.Int32
+}
+
+// ProcessHook 仅在目标提交上注入错误。onCommit 有值时先执行真实脚本，再替换成功回包。
+func (h *fixedWriteFaultHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		args := cmd.Args()
+		if (cmd.Name() != "evalsha" && cmd.Name() != "eval") || len(args) < 4 || args[3] != h.lock {
+			return next(ctx, cmd)
+		}
+		switch args[1] {
+		case refreshLockScript.Hash(), stripLeadingLuaComments(refreshLockLuaAsset):
+			h.renewals.Add(1)
+		case releaseLockScript.Hash(), stripLeadingLuaComments(releaseLockLuaAsset):
+			h.releases.Add(1)
+		case guardedMutationScript.Hash(), guardedMutationLua:
+			// 只拦截首次数据写入，后续分发会被计数并保留原行为。
+			if len(args) < 5 || args[4] != h.key || h.writes.Add(1) != 1 {
+				return next(ctx, cmd)
+			}
+			if h.onCommit != nil {
+				if err := next(ctx, cmd); err != nil {
+					return err
+				}
+				if err := h.onCommit(ctx); err != nil {
+					cmd.SetErr(err)
+					return err
+				}
+			}
+			cmd.SetErr(h.fault)
+			return h.fault
+		}
+		return next(ctx, cmd)
+	}
+}
+
 // TestGuardedWriteFailureAfterRenewal 验证数据命令错误保留原分类，旧数据与删除候选保持原状。
 func TestGuardedWriteFailureAfterRenewal(t *testing.T) {
 	ctx := t.Context()
